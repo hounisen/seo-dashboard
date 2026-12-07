@@ -5,6 +5,7 @@ import { analyzeSeo, SeoInput, SeoResult, KeywordStatus, containsKeyword, toPlai
 import { parseGscQueryPage, parseAhrefsUrls, buildPerformance, Performance, PeriodInfo, normUrl, OVERLAP_LABEL, GscPageRow, GscPageParse, AhrefsUrlRow, OverlapResult } from '@/lib/overlap'
 import { buildBrief } from '@/lib/suggestBrief'
 import { buildActionPlan, PlanEntry, ExaminedInfo } from '@/lib/actionPlan'
+import { parseDocx } from '@/lib/docxImport'
 import { SerpData, PageTypeInput, KIND_LABEL } from '@/lib/serpAnalysis'
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -481,11 +482,11 @@ const SUGG_STORE_KEY = 'seoSuggestions'
 // Forslag knyttes til den analyserede URL, så forslag fra forskellige sider ikke blandes
 const suggKey = (u: string) => (u || '').trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, '').replace(/[?#].*$/, '').replace(/\/+$/, '') || '(ingen-url)'
 
-function DiffText({ current, proposed }: { current: string; proposed: string }) {
+function DiffText({ current, proposed, cls = 'bg-yellow-200' }: { current: string; proposed: string; cls?: string }) {
   const cur = new Set(current.toLowerCase().split(/\s+/).filter(Boolean))
   return (
     <span>
-      {proposed.split(/(\s+)/).map((w, i) => (w.trim() && !cur.has(w.toLowerCase()) ? <mark key={i} className="bg-yellow-200 rounded px-0.5">{w}</mark> : <span key={i}>{w}</span>))}
+      {proposed.split(/(\s+)/).map((w, i) => (w.trim() && !cur.has(w.toLowerCase()) ? <mark key={i} className={`${cls} rounded px-0.5`}>{w}</mark> : <span key={i}>{w}</span>))}
     </span>
   )
 }
@@ -576,6 +577,104 @@ function OverlapPanel({ overlap, gscDataNote }: { overlap: OverlapResult; gscDat
         ))}
       </div>
       <ul className="mt-3 text-xs text-gray-400 list-disc ml-4">{overlap.notes.map((n, i) => <li key={i}>{n}</li>)}</ul>
+    </div>
+  )
+}
+
+interface CmpState { title: string; meta: string; h1: string; body: string; fileName: string; warnings: string[]; notInFile: string[]; ready: boolean }
+const RANK: Record<string, number> = { ok: 0, neutral: 0, warn: 1, error: 2 }
+function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft }: {
+  scraped: ScrapedSnapshot
+  cmp: CmpState
+  setCmp: (c: CmpState) => void
+  analyze: (c: { title: string; meta: string; h1: string; body: string }) => SeoResult
+  onUseDraft: (c: { title: string; meta: string; h1: string; body: string }) => void
+}) {
+  const [err, setErr] = useState('')
+  const hasLive = !!scraped.pageTitle || !!scraped.bodyContent
+  const cur = useMemo(() => (hasLive ? analyze({ title: scraped.pageTitle, meta: scraped.metaDescription, h1: scraped.h1, body: scraped.bodyContent }) : null), [hasLive, scraped, analyze])
+  const neu = useMemo(() => (hasLive ? analyze({ title: cmp.title, meta: cmp.meta, h1: cmp.h1, body: cmp.body }) : null), [hasLive, cmp.title, cmp.meta, cmp.h1, cmp.body, analyze])
+  const upload = async (f: File | undefined) => {
+    if (!f) return
+    setErr('')
+    try {
+      if (!/\.docx$/i.test(f.name)) { setErr('Vælg en Word-fil (.docx).'); return }
+      const v = await parseDocx(await f.arrayBuffer())
+      const notInFile = [v.title === null ? 'Title' : '', v.meta === null ? 'Meta description' : '', v.h1 === null ? 'H1' : ''].filter(Boolean)
+      setCmp({ ...cmp, title: v.title ?? scraped.pageTitle, meta: v.meta ?? scraped.metaDescription, h1: v.h1 ?? scraped.h1, body: v.body || scraped.bodyContent, fileName: f.name, warnings: v.warnings, notInFile, ready: true })
+    } catch (e) { setErr(e instanceof Error ? e.message : 'Filen kunne ikke læses.') }
+  }
+  if (!hasLive) return <p className="text-sm text-gray-500 bg-white rounded-2xl p-6 border border-gray-100" data-testid="cmp-nolive">Hent den nuværende side først (Hent og analysér), så der er noget at sammenligne med.</p>
+  const n = (x: number) => x.toLocaleString('da-DK')
+  const words = (t: string) => (t.toLowerCase().match(/[a-zæøå0-9]+/g) || [])
+  const h2 = (t: string) => (t.match(/^##\s/gm) || []).length
+  const changed = cmp.title !== scraped.pageTitle || cmp.meta !== scraped.metaDescription || cmp.h1 !== scraped.h1 || cmp.body !== scraped.bodyContent
+  const wc = words(toPlainText(scraped.bodyContent)).length, wn = words(toPlainText(cmp.body)).length
+  const delta = (a: number, b: number) => (b === a ? '±0' : `${b > a ? '+' : ''}${b - a}`)
+  const recChanges = cur && neu ? neu.recommendations.map(r => { const o = cur.recommendations.find(x => x.id === r.id); return o ? { r, o, d: RANK[r.status] - RANK[o.status] } : null }).filter((x): x is { r: typeof neu.recommendations[0]; o: typeof neu.recommendations[0]; d: number } => !!x && (x.d !== 0 || x.r.statusLabel !== x.o.statusLabel)) : []
+  const field = (label: string, key: 'title' | 'meta' | 'h1', old: string, val: string, rows = 1) => (
+    <div className="grid md:grid-cols-2 gap-3" data-testid={`cmp-${key}`}>
+      <div><p className="text-xs font-semibold text-gray-400 mb-1">{label} – nuværende ({old.length} tegn)</p><div className="text-sm text-gray-700 bg-gray-50 rounded-lg px-3 py-2 min-h-[2.5rem] whitespace-pre-wrap">{old || <span className="text-gray-300">(tom)</span>}</div></div>
+      <div><p className="text-xs font-semibold text-blue-600 mb-1">{label} – ny version ({val.length} tegn){cmp.notInFile.indexOf(key === 'title' ? 'Title' : key === 'meta' ? 'Meta description' : 'H1') >= 0 ? <span className="ml-1 text-amber-600">· ikke i filen, uændret</span> : null}</p>
+        <textarea data-testid={`cmp-in-${key}`} rows={rows} value={val} onChange={e => setCmp({ ...cmp, [key]: e.target.value, ready: true })} className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-blue-400" />
+        {val !== old && <p className="text-xs text-gray-500 mt-1"><DiffText current={old} proposed={val} /></p>}
+      </div>
+    </div>
+  )
+  return (
+    <div className="space-y-4" data-testid="cmp-tab">
+      <p className="text-xs text-gray-500 bg-amber-50 border border-amber-100 rounded-xl px-4 py-2">Sammenligner den nuværende (scrapede) side med en ny version. Intet publiceres, og den nuværende side og dine gemte forslag er uændrede. Scoren er kun automatiske on-page-kontroller – effekten på placeringer ses først i GSC efter publicering. Den nye version gemmes ikke ved genindlæsning.</p>
+      <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100">
+        <div className="flex flex-wrap items-center gap-3 mb-4">
+          <label className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer">Upload Word-fil (.docx)
+            <input data-testid="cmp-file" type="file" accept=".docx" className="hidden" onChange={e => { upload(e.target.files?.[0]); e.target.value = '' }} />
+          </label>
+          <button onClick={() => setCmp({ title: scraped.pageTitle, meta: scraped.metaDescription, h1: scraped.h1, body: scraped.bodyContent, fileName: '', warnings: [], notInFile: [], ready: true })} className="px-3 py-1.5 rounded-lg border border-gray-200 text-xs font-semibold text-gray-600">Nulstil til nuværende</button>
+          {cmp.fileName && <span className="text-xs text-gray-500">Indlæst: {cmp.fileName}</span>}
+          <span className="text-xs text-gray-400">Eller ret direkte i felterne – sammenligningen opdateres med det samme.</span>
+        </div>
+        {err && <p data-testid="cmp-error" className="text-xs text-red-700 bg-red-50 border border-red-100 rounded px-3 py-2 mb-3">{err}</p>}
+        {cmp.warnings.length > 0 && <ul data-testid="cmp-warnings" className="text-xs text-amber-700 bg-amber-50 rounded px-3 py-2 mb-3 list-disc ml-4">{cmp.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>}
+        <div className="space-y-4">
+          {field('Title', 'title', scraped.pageTitle, cmp.title)}
+          {field('Meta description', 'meta', scraped.metaDescription, cmp.meta, 3)}
+          {field('H1', 'h1', scraped.h1, cmp.h1)}
+          <div>
+            <p className="text-xs font-semibold text-blue-600 mb-1">Indhold – ny version (markdown: # H1, ## H2, - punkter)</p>
+            <textarea data-testid="cmp-in-body" rows={10} value={cmp.body} onChange={e => setCmp({ ...cmp, body: e.target.value, ready: true })} className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 font-mono focus:outline-none focus:border-blue-400" />
+          </div>
+        </div>
+      </div>
+      {cur && neu && (
+        <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100" data-testid="cmp-result">
+          <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-3">Hvad ændringen betyder (on-page)</p>
+          {!changed ? <p className="text-sm text-gray-500" data-testid="cmp-nochange">Den nye version er identisk med den nuværende. Upload en Word-fil eller ret i felterne.</p> : (<>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center mb-4">
+              <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">On-page-score</div><div className="text-lg font-bold" data-testid="cmp-score">{cur.percentage}% → {neu.percentage}%</div><div className="text-xs text-gray-500">{delta(cur.percentage, neu.percentage)} point</div></div>
+              <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Ord</div><div className="text-lg font-bold">{n(wc)} → {n(wn)}</div><div className="text-xs text-gray-500">{delta(wc, wn)}</div></div>
+              <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">H2-overskrifter</div><div className="text-lg font-bold">{h2(scraped.bodyContent)} → {h2(cmp.body)}</div></div>
+              <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Hovedsøgeord i teksten</div><div className="text-lg font-bold">{cur.targetKeywordCount} → {neu.targetKeywordCount}</div><div className="text-xs text-gray-500">semantiske: {cur.semanticKeywordsCovered}/{cur.semanticKeywordsTotal} → {neu.semanticKeywordsCovered}/{neu.semanticKeywordsTotal}</div></div>
+            </div>
+            <p className="text-xs font-semibold text-gray-500 mb-1">Anbefalinger, der ændrer sig</p>
+            {recChanges.length === 0 ? <p className="text-xs text-gray-400 mb-3">Ingen automatiske kontroller ændrer status.</p> : (
+              <ul className="space-y-1 mb-3" data-testid="cmp-recs">{recChanges.map(c => (
+                <li key={c.r.id} className="text-xs flex flex-wrap gap-2 items-baseline"><span className={`font-bold px-1.5 py-0.5 rounded ${c.d < 0 ? 'bg-emerald-100 text-emerald-700' : c.d > 0 ? 'bg-red-100 text-red-600' : 'bg-gray-100 text-gray-600'}`}>{c.d < 0 ? 'Forbedret' : c.d > 0 ? 'Forværret' : 'Ændret'}</span><b className="text-gray-700">{c.r.label}</b><span className="text-gray-500">{c.o.statusLabel} → {c.r.statusLabel}</span><span className="text-gray-400">{c.r.detail}</span></li>
+              ))}</ul>
+            )}
+            <details className="text-xs" data-testid="cmp-bodydiff"><summary className="cursor-pointer font-semibold text-gray-600">Ændringer i indholdet (fjernet / tilføjet)</summary>
+              <div className="grid md:grid-cols-2 gap-3 mt-2">
+                <div className="bg-gray-50 rounded-lg p-3 whitespace-pre-wrap max-h-96 overflow-auto"><DiffText current={cmp.body} proposed={scraped.bodyContent} cls="bg-red-200" /></div>
+                <div className="bg-gray-50 rounded-lg p-3 whitespace-pre-wrap max-h-96 overflow-auto"><DiffText current={scraped.bodyContent} proposed={cmp.body} /></div>
+              </div>
+              <p className="text-gray-400 mt-1">Rød = findes kun i nuværende. Gul = findes kun i ny version.</p>
+            </details>
+            <div className="mt-4 flex items-center gap-3">
+              <button data-testid="cmp-use" onClick={() => onUseDraft({ title: cmp.title, meta: cmp.meta, h1: cmp.h1, body: cmp.body })} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold">Brug som kladde i Rediger live</button>
+              <span className="text-xs text-gray-400">Erstatter kladden i «Rediger live». Den scrapede original er uændret.</span>
+            </div>
+          </>)}
+        </div>
+      )}
     </div>
   )
 }
@@ -1145,6 +1244,7 @@ export default function SeoDashboard() {
   const [kwOverview, setKwOverview] = useState<KwOverviewRow[]>([])
   const [scraped, setScraped] = useState<ScrapedSnapshot>({ pageTitle: '', metaDescription: '', h1: '', bodyContent: '' })
   const [originalResult, setOriginalResult] = useState<SeoResult | null>(null)
+  const [cmp, setCmp] = useState<CmpState>({ title: '', meta: '', h1: '', body: '', fileName: '', warnings: [], notInFile: [], ready: false })
   const [activePanel, setActivePanel] = useState<'dashboard' | 'ahrefs' | 'gsc'>('dashboard')
   const [competitorAnalysis, setCompetitorAnalysis] = useState<{url: string, result: SeoResult}[]>([])
   const [analyzingCompetitor, setAnalyzingCompetitor] = useState(false)
@@ -1172,6 +1272,18 @@ export default function SeoDashboard() {
     }
     setResult(analyzeSeo(input))
   }, [form, gscData, kwOverview, kwStatus, serpMap, b2bOverride, sortimentOk, serpIssue, gscPages, gscPagesMeta, ahrefsUrls, gscValidationError])
+
+  // Analyse af en version af siden (nuværende eller ny) med præcis samme indstillinger som resten af dashboardet
+  const analyzeVersion = useCallback((c: { title: string; meta: string; h1: string; body: string }): SeoResult => analyzeSeo({
+    url: form.url, competitorUrls: [], targetKeyword: form.targetKeyword.trim(),
+    semanticKeywords: form.semanticKeywords.split(',').map(x => x.trim()).filter(Boolean),
+    pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body,
+    structuredDataTypes: form.structuredDataTypes, structuredDataVerified: form.structuredDataVerified,
+    gsc: gscData, intentFit: form.intentFit, businessContext: form.businessContext, keywordStatus: kwStatus, b2bOverride, sortimentConfirmed: sortimentOk, serpIssues: serpIssue, analysisMode: form.analysisMode, pageType: form.pageType, gscMeta: { url: form.gscUrl, period: form.gscPeriod }, serp: serpMap, gscPages, gscPagesMeta, ahrefsUrls, gscValidationError,
+    kwData: kwOverview.map(k => ({ keyword: k.keyword, volume: k.volume, difficulty: k.difficulty, intents: k.intents })),
+  } as SeoInput), [form.url, form.targetKeyword, form.semanticKeywords, form.structuredDataTypes, form.structuredDataVerified, form.intentFit, form.businessContext, form.analysisMode, form.pageType, form.gscUrl, form.gscPeriod, gscData, kwStatus, b2bOverride, sortimentOk, serpIssue, serpMap, gscPages, gscPagesMeta, ahrefsUrls, gscValidationError, kwOverview])
+  // Ny version nulstilles til den nuværende side, når siden hentes igen
+  useEffect(() => { setCmp({ title: scraped.pageTitle, meta: scraped.metaDescription, h1: scraped.h1, body: scraped.bodyContent, fileName: '', warnings: [], notInFile: [], ready: false }) }, [scraped])
 
   // Analyse af en anden URL (til handlingsplanen) med samme regler og data som den aktive side
   const analyzeOther = (url: string, c: { title: string; meta: string; h1: string; body: string }, keyword: string, pageType: PageTypeInput): SeoResult => {
@@ -1967,6 +2079,7 @@ export default function SeoDashboard() {
                   {([
                     ['overblik', 'Overblik'],
                     ['editor', 'Rediger live'],
+                    ['foerefter', 'Før/efter'],
                     ['anbefalinger', 'Anbefalinger'],
                     ['keywords', 'Keywords'],
                     ...(competitorAnalysis.length > 0 ? [['konkurrent', 'Konkurrenter']] : []),
@@ -2190,6 +2303,9 @@ export default function SeoDashboard() {
                 <LiveEditor scraped={scraped} form={form} updateForm={updateForm} setForm={setForm} result={result} originalResult={originalResult} />
 
                 </>)}
+                {dashTab === 'foerefter' && (
+                  <CompareTab scraped={scraped} cmp={cmp} setCmp={setCmp} analyze={analyzeVersion} onUseDraft={c => { setForm(prev => ({ ...prev, pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body })); setDashTab('editor') }} />
+                )}
                 {dashTab === 'anbefalinger' && (<>
                 {/* Recommendations */}
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-1">
