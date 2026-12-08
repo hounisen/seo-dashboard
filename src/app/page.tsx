@@ -641,7 +641,7 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft }: {
           {field('H1', 'h1', scraped.h1, cmp.h1)}
           <div>
             <p className="text-xs font-semibold text-blue-600 mb-1">Indhold – ny version (markdown: # H1, ## H2, - punkter)</p>
-            <textarea data-testid="cmp-in-body" rows={10} value={cmp.body} onChange={e => { const body = e.target.value; const m = body.match(/^\s*#\s+(.+?)\s*$/m); const first = body.split('\n').find(l => l.trim()) || ''; setCmp({ ...cmp, body, h1: m && /^\s*#\s/.test(first) ? m[1].replace(/\*+/g, '').trim() : cmp.h1, ready: true }) }} className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 font-mono focus:outline-none focus:border-blue-400" />
+            <textarea data-testid="cmp-in-body" rows={10} value={cmp.body} onChange={e => setCmp({ ...cmp, body: e.target.value, ready: true })} className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 font-mono focus:outline-none focus:border-blue-400" />
           </div>
         </div>
       </div>
@@ -658,7 +658,7 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft }: {
             <p className="text-xs font-semibold text-gray-500 mb-1">Anbefalinger, der ændrer sig</p>
             {recChanges.length === 0 ? <p className="text-xs text-gray-400 mb-3">Ingen automatiske kontroller ændrer status.</p> : (
               <ul className="space-y-1 mb-3" data-testid="cmp-recs">{recChanges.map(c => (
-                <li key={c.r.id} className="text-xs flex flex-wrap gap-2 items-baseline"><span className={`font-bold px-1.5 py-0.5 rounded ${c.d < 0 ? 'bg-emerald-100 text-emerald-700' : c.d > 0 ? 'bg-red-100 text-red-600' : 'bg-gray-100 text-gray-600'}`}>{c.d < 0 ? 'Forbedret' : c.d > 0 ? 'Forværret' : 'Ændret'}</span><b className="text-gray-700">{c.r.label}</b><span className="text-gray-500">{c.o.statusLabel} → {c.r.statusLabel}</span><span className="text-gray-400">{c.r.detail.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()}</span></li>
+                <li key={c.r.id} className="text-xs flex flex-wrap gap-2 items-baseline"><span className={`font-bold px-1.5 py-0.5 rounded ${c.d < 0 ? 'bg-emerald-100 text-emerald-700' : c.d > 0 ? 'bg-red-100 text-red-600' : 'bg-gray-100 text-gray-600'}`}>{c.d < 0 ? 'Forbedret' : c.d > 0 ? 'Forværret' : 'Ændret'}</span><b className="text-gray-700">{c.r.label}</b><span className="text-gray-500">{c.o.statusLabel} → {c.r.statusLabel}</span><span className="text-gray-400">{c.r.detail}</span></li>
               ))}</ul>
             )}
             <details className="text-xs" data-testid="cmp-bodydiff"><summary className="cursor-pointer font-semibold text-gray-600">Ændringer i indholdet (fjernet / tilføjet)</summary>
