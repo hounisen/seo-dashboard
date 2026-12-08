@@ -1328,8 +1328,11 @@ export default function SeoDashboard() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: form.url }),
+        signal: AbortSignal.timeout(70000),
       })
-      const data = await res.json()
+      let data: any = null
+      try { data = await res.json() } catch { /* ikke JSON, fx timeout-side fra serveren */ }
+      if (!data) { setScrapeError(`Serveren svarede ikke med data (HTTP ${res.status}). Det er typisk en timeout hos Vercel eller Firecrawl – prøv igen om lidt.`); return }
       if (!res.ok || data.error) {
         setScrapeError(data.error ?? 'Scraping fejlede')
         return
