@@ -209,14 +209,11 @@ function LiveEditor({ scraped, form, updateForm, setForm, result, originalResult
             <p className="text-xs font-bold tracking-widest uppercase text-indigo-400 mb-0.5">Live Tekst Editor</p>
             <p className="text-xs text-gray-500">Rediger direkte – scoren opdateres øjeblikkeligt</p>
           </div>
-          {originalResult && (
+          {originalResult && result && (
             <div className="text-right">
-              <div className="flex items-center gap-2 justify-end">
-                <span className="text-xs text-gray-400">Score</span>
-                <span className={`text-2xl font-extrabold tabular-nums ${pct >= 70 ? 'text-emerald-600' : pct >= 45 ? 'text-amber-600' : 'text-red-500'}`}>{pct}%</span>
-                {delta !== 0 && <span className={`text-sm font-bold px-2 py-0.5 rounded-full ${delta > 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-600'}`}>{delta > 0 ? `▲ +${delta}` : `▼ ${delta}`}</span>}
-              </div>
-              <p className="text-xs text-gray-400 mt-0.5">Originalt: {origPct}%</p>
+              <div className="text-xs text-gray-400">Formelle kontroller</div>
+              <div className="text-sm font-bold text-gray-700 tabular-nums">{result.score} af {result.maxScore} bestået</div>
+              <p className="text-xs text-gray-400 mt-0.5">Originalt: {originalResult.score} af {originalResult.maxScore}</p>
             </div>
           )}
         </div>
@@ -225,7 +222,7 @@ function LiveEditor({ scraped, form, updateForm, setForm, result, originalResult
         <div>
           <div className="flex items-center justify-between mb-1.5">
             <label className="text-xs font-bold text-gray-600 uppercase tracking-wide">Title Tag</label>
-            <span className={`text-xs tabular-nums font-semibold ${form.pageTitle.length > 65 ? 'text-red-400' : form.pageTitle.length >= 30 ? 'text-emerald-500' : 'text-gray-400'}`}>{form.pageTitle.length}/65</span>
+            <span className={`text-xs tabular-nums font-semibold ${form.pageTitle.length > 60 ? 'text-amber-500' : form.pageTitle.length >= 30 ? 'text-emerald-500' : 'text-gray-400'}`}>{form.pageTitle.length}/60</span>
           </div>
           {scraped.pageTitle && scraped.pageTitle !== form.pageTitle && <p className="text-xs text-gray-400 mb-1.5 line-through truncate">{scraped.pageTitle}</p>}
           <input type="text" value={form.pageTitle} onChange={e => updateForm('pageTitle', e.target.value)}
@@ -536,7 +533,7 @@ function PerformancePanel({ perf }: { perf: Performance }) {
   )
 }
 
-function OverviewCard({ result, form, dq, goTo }: { result: SeoResult; form: FormState; dq: DataQuality; goTo: (t: string) => void }) {
+function OverviewCard({ result, form, dq, goTo, planAction, planReason }: { result: SeoResult; form: FormState; dq: DataQuality; goTo: (t: string) => void; planAction: string | null; planReason: string }) {
   const [workStatus, setWorkStatus] = useState('AFVENTER')
   useEffect(() => { try { const r = JSON.parse(localStorage.getItem(WORK_KEY) || '{}'); setWorkStatus(r[suggKey(form.url)]?.status || 'AFVENTER') } catch { /* ingen */ } }, [form.url])
   const n = (x: number) => x.toLocaleString('da-DK')
@@ -581,7 +578,10 @@ function OverviewCard({ result, form, dq, goTo }: { result: SeoResult; form: For
       )}
       <div data-testid="top-recs">
         <p className="text-xs font-semibold text-gray-500 mb-1">{top.length > 0 ? `De vigtigste anbefalinger (${top.length} af højst 3)` : 'Anbefaling'}</p>
-        {top.length === 0 ? <p className="text-sm text-emerald-700 bg-emerald-50 rounded-lg px-3 py-2">BEHOLD – ingen dokumenteret forbedringsmulighed i de undersøgte forhold. Lad det, der virker, være i fred.</p> : (
+        {top.length === 0 ? (planAction === 'BEHOLD' || planAction === 'INGEN HANDLING' || planAction === null
+          ? <p className="text-sm text-emerald-700 bg-emerald-50 rounded-lg px-3 py-2">{planAction === 'INGEN HANDLING' ? 'INGEN HANDLING' : 'BEHOLD'} – ingen dokumenteret forbedringsmulighed i de undersøgte forhold. Lad det, der virker, være i fred.</p>
+          : <p className="text-sm text-amber-800 bg-amber-50 rounded-lg px-3 py-2" data-testid="overview-plan-action"><b>{planAction}</b> – ingen dokumenterede problemer i de formelle kontroller, men {planReason.charAt(0).toLowerCase() + planReason.slice(1)}</p>
+        ) : (
           <ol className="list-decimal ml-5 space-y-1 text-sm text-gray-700">{top.map(r => <li key={r.id}><b>{r.label}:</b> {r.observation} <span className="text-gray-500">→ {r.action}</span></li>)}</ol>
         )}
         <button onClick={() => goTo('optimering')} className="mt-2 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold">Gå til Optimering</button>
@@ -1781,16 +1781,7 @@ export default function SeoDashboard() {
           {result && (
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-2 text-sm">
-                <span className={`font-bold tabular-nums ${pct >= 70 ? 'text-emerald-600' : pct >= 45 ? 'text-amber-600' : 'text-red-500'}`}>{pct}%</span>
-                {originalResult && pct !== originalResult.percentage && (
-                  <span className={`text-xs font-semibold px-1.5 py-0.5 rounded ${pct > originalResult.percentage ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-600'}`}>
-                    {pct > originalResult.percentage ? '▲' : '▼'} {Math.abs(pct - originalResult.percentage)}%
-                  </span>
-                )}
-                <span className="text-gray-400 text-xs">On-page</span>
-                {result.potentialScore !== null && (
-                  <span className="text-xs text-gray-500 ml-2"><span className="font-bold text-purple-600 tabular-nums">{result.potentialScore}%</span> potentiale</span>
-                )}
+                <span className="text-gray-500 text-xs">Formelle kontroller: <b className="text-gray-700 tabular-nums">{result.score} af {result.maxScore}</b> bestået</span>
               </div>
               <button
                 onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
@@ -2139,9 +2130,9 @@ export default function SeoDashboard() {
                   <label className="text-xs font-semibold text-gray-500 flex items-center justify-between mb-1.5">
                     <span>Title Tag</span>
                     <span className={`text-xs font-normal tabular-nums ${
-                      form.pageTitle.length > 65 ? 'text-red-400' :
+                      form.pageTitle.length > 60 ? 'text-amber-500' :
                       form.pageTitle.length >= 30 ? 'text-emerald-500' : 'text-gray-400'
-                    }`}>{form.pageTitle.length}/65</span>
+                    }`}>{form.pageTitle.length}/60</span>
                   </label>
                   <input
                     type="text"
@@ -2259,7 +2250,7 @@ export default function SeoDashboard() {
                   </ul>
                   <p className="text-xs text-gray-400 mt-3">En anbefaling skal være fagligt begrundet. Scoren er et hjælpemiddel – ikke et mål i sig selv.</p>
                 </div>
-                <OverviewCard result={result} form={form} dq={dataQuality} goTo={setDashTab} />
+                <OverviewCard result={result} form={form} dq={dataQuality} goTo={setDashTab} planAction={(() => { const st = suggStore[suggKey(form.url)]; return st && st.items.length > 0 ? 'OPTIMÉR' : st && st.behold?.behold ? 'BEHOLD' : 'UNDERSØG' })()} planReason={(() => { const st = suggStore[suggKey(form.url)]; return st && st.items.length > 0 ? `der er gemt ${st.items.length} tekstforslag – se fanen Optimering.` : 'siden er endnu ikke undersøgt med tekstforslag. Åbn Optimering for handlingsplanen og bed om forslag, hvis du vil have en begrundet vurdering.' })()} />
 
                 </>)}
                 {inTab('konkurrent') && competitorAnalysis.length > 0 && (<>
@@ -2778,7 +2769,7 @@ export default function SeoDashboard() {
                                           Position #{row.position.toFixed(1)} · {row.impressions.toLocaleString()} impressions
                                         </div>
                                       </div>
-                                      <span title="Teoretisk beregning (30 % CTR), ikke dokumenteret trafikpotentiale" className="px-2 py-1 bg-blue-100 text-blue-800 text-xs font-semibold rounded">teoretisk ≈ +{estimatedBoost} klik</span>
+
                                     </div>
                                   )
                                 })}
