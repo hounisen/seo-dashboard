@@ -6,6 +6,7 @@ import { parseGscQueryPage, parseAhrefsUrls, buildPerformance, Performance, Peri
 import { buildBrief } from '@/lib/suggestBrief'
 import { buildActionPlan, PlanEntry, ExaminedInfo } from '@/lib/actionPlan'
 import { parseDocx } from '@/lib/docxImport'
+import { rateKeywords, rateInternalLinks, rateIntent, linkDiff, type Rating } from '@/lib/versionCompare'
 import { SerpData, PageTypeInput, KIND_LABEL } from '@/lib/serpAnalysis'
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -583,7 +584,34 @@ function OverlapPanel({ overlap, gscDataNote }: { overlap: OverlapResult; gscDat
 
 interface CmpState { title: string; meta: string; h1: string; body: string; fileName: string; warnings: string[]; notInFile: string[]; ready: boolean }
 const RANK: Record<string, number> = { ok: 0, neutral: 0, warn: 1, error: 2 }
-function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft }: {
+function RatingCard({ testid, title, a, b, extra }: { testid: string; title: string; a: Rating; b: Rating; extra?: React.ReactNode }) {
+  const fmt = (x: number | null) => (x === null ? 'ikke vurderet' : `${x} %`)
+  const d = a.score !== null && b.score !== null ? b.score - a.score : null
+  const rowsOf = (r: Rating) => r.rows
+  return (
+    <div className="bg-gray-50 rounded-xl p-3" data-testid={testid}>
+      <div className="text-xs text-gray-400">{title}</div>
+      <div className="text-lg font-bold" data-testid={testid + '-score'}>{fmt(a.score)} → {fmt(b.score)}</div>
+      {d !== null && <div className="text-xs text-gray-500">{d === 0 ? '±0' : (d > 0 ? '+' : '') + d} point</div>}
+      {extra}
+      {b.rows.length > 0 && (
+        <details className="text-xs mt-2"><summary className="cursor-pointer font-semibold text-gray-600">Se checkliste</summary>
+          <table className="w-full mt-1"><tbody>{rowsOf(b).map((r, i) => { const o = a.rows[i]; return (
+            <tr key={i} className="border-t border-gray-100 align-top"><td className="py-1 pr-2 text-gray-700">{r.label}{r.note ? <div className="text-gray-400">{r.note}</div> : null}</td><td className="whitespace-nowrap text-gray-500">{o ? o.earned : '–'} → <b className={o && r.earned > o.earned ? 'text-emerald-700' : o && r.earned < o.earned ? 'text-red-600' : ''}>{r.earned}</b> / {r.max}</td></tr>
+          ) })}</tbody></table>
+        </details>
+      )}
+      {b.notes.map((t, i) => <p key={i} className="text-xs text-gray-400 mt-1">{t}</p>)}
+    </div>
+  )
+}
+function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft, target, semantic, pageUrl, onSerp, serpBusy, serpErr }: {
+  onSerp: (kw: string) => void
+  serpBusy: boolean
+  serpErr: string
+  target: string
+  semantic: string[]
+  pageUrl: string
   scraped: ScrapedSnapshot
   cmp: CmpState
   setCmp: (c: CmpState) => void
@@ -605,6 +633,14 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft }: {
     } catch (e) { setErr(e instanceof Error ? e.message : 'Filen kunne ikke læses.') }
   }
   if (!hasLive) return <p className="text-sm text-gray-500 bg-white rounded-2xl p-6 border border-gray-100" data-testid="cmp-nolive">Hent den nuværende side først (Hent og analysér), så der er noget at sammenligne med.</p>
+  const rt = useMemo(() => {
+    if (!hasLive) return null
+    const c = { title: scraped.pageTitle, meta: scraped.metaDescription, h1: scraped.h1, body: scraped.bodyContent }
+    const nw = { title: cmp.title, meta: cmp.meta, h1: cmp.h1, body: cmp.body }
+    const serp = target ? (cur?.serpAnalyses[normKw(target)] ?? null) : null
+    const lc = rateInternalLinks(c, pageUrl), ln = rateInternalLinks(nw, pageUrl)
+    return { kwC: rateKeywords(c, target, semantic), kwN: rateKeywords(nw, target, semantic), lkC: lc, lkN: ln, ld: linkDiff(lc.links, ln.links), inC: rateIntent(c, serp), inN: rateIntent(nw, serp) }
+  }, [hasLive, scraped, cmp.title, cmp.meta, cmp.h1, cmp.body, target, semantic, pageUrl, cur])
   const n = (x: number) => x.toLocaleString('da-DK')
   const words = (t: string) => (t.toLowerCase().match(/[a-zæøå0-9]+/g) || [])
   const h2 = (t: string) => (t.match(/^##\s/gm) || []).length
@@ -641,7 +677,7 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft }: {
           {field('H1', 'h1', scraped.h1, cmp.h1)}
           <div>
             <p className="text-xs font-semibold text-blue-600 mb-1">Indhold – ny version (markdown: # H1, ## H2, - punkter)</p>
-            <textarea data-testid="cmp-in-body" rows={10} value={cmp.body} onChange={e => setCmp({ ...cmp, body: e.target.value, ready: true })} className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 font-mono focus:outline-none focus:border-blue-400" />
+            <textarea data-testid="cmp-in-body" rows={10} value={cmp.body} onChange={e => { const body = e.target.value; const m = body.match(/^\s*#\s+(.+?)\s*$/m); const first = body.split('\n').find(l => l.trim()) || ''; setCmp({ ...cmp, body, h1: m && /^\s*#\s/.test(first) ? m[1].replace(/\*+/g, '').trim() : cmp.h1, ready: true }) }} className="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 font-mono focus:outline-none focus:border-blue-400" />
           </div>
         </div>
       </div>
@@ -655,10 +691,17 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft }: {
               <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">H2-overskrifter</div><div className="text-lg font-bold">{h2(scraped.bodyContent)} → {h2(cmp.body)}</div></div>
               <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Hovedsøgeord i teksten</div><div className="text-lg font-bold">{cur.targetKeywordCount} → {neu.targetKeywordCount}</div><div className="text-xs text-gray-500">semantiske: {cur.semanticKeywordsCovered}/{cur.semanticKeywordsTotal} → {neu.semanticKeywordsCovered}/{neu.semanticKeywordsTotal}</div></div>
             </div>
+            {rt && (
+              <div className="grid md:grid-cols-3 gap-3 mb-4" data-testid="cmp-ratings">
+                <RatingCard testid="rate-keywords" title="Søgeord" a={rt.kwC} b={rt.kwN} />
+                <RatingCard testid="rate-links" title="Interne links" a={rt.lkC} b={rt.lkN} extra={<div className="text-xs text-gray-500 mt-2" data-testid="rate-links-diff">{rt.ld.added.length === 0 && rt.ld.removed.length === 0 ? 'Ingen ændring i interne links.' : <>{rt.ld.added.length > 0 && <div>Tilføjet: {rt.ld.added.map(l => l.href).join(', ')}</div>}{rt.ld.removed.length > 0 && <div>Fjernet: {rt.ld.removed.map(l => l.href).join(', ')}</div>}</>}</div>} />
+                <RatingCard testid="rate-intent" title="Søgeintention" a={rt.inC} b={rt.inN} extra={<div className="text-xs text-gray-500 mt-2">{rt.inN.serpIntent ? <>SERP: {rt.inN.serpIntent}. </> : null}Tekst nu: {rt.inC.lean} → ny: {rt.inN.lean}.{!rt.inN.assessed && target && <div className="mt-2"><button data-testid="rate-serp-btn" disabled={serpBusy} onClick={() => onSerp(target)} className="px-2 py-1 rounded-lg bg-blue-600 text-white font-semibold disabled:bg-gray-300">{serpBusy ? 'Henter…' : 'Hent SERP for hovedsøgeord'}</button><div className="text-gray-400 mt-1">Bruger Ahrefs-enheder én gang; gemmes 24 timer.</div>{serpErr && <div className="text-red-600 mt-1">{serpErr}</div>}</div>}</div>} />
+              </div>
+            )}
             <p className="text-xs font-semibold text-gray-500 mb-1">Anbefalinger, der ændrer sig</p>
             {recChanges.length === 0 ? <p className="text-xs text-gray-400 mb-3">Ingen automatiske kontroller ændrer status.</p> : (
               <ul className="space-y-1 mb-3" data-testid="cmp-recs">{recChanges.map(c => (
-                <li key={c.r.id} className="text-xs flex flex-wrap gap-2 items-baseline"><span className={`font-bold px-1.5 py-0.5 rounded ${c.d < 0 ? 'bg-emerald-100 text-emerald-700' : c.d > 0 ? 'bg-red-100 text-red-600' : 'bg-gray-100 text-gray-600'}`}>{c.d < 0 ? 'Forbedret' : c.d > 0 ? 'Forværret' : 'Ændret'}</span><b className="text-gray-700">{c.r.label}</b><span className="text-gray-500">{c.o.statusLabel} → {c.r.statusLabel}</span><span className="text-gray-400">{c.r.detail}</span></li>
+                <li key={c.r.id} className="text-xs flex flex-wrap gap-2 items-baseline"><span className={`font-bold px-1.5 py-0.5 rounded ${c.d < 0 ? 'bg-emerald-100 text-emerald-700' : c.d > 0 ? 'bg-red-100 text-red-600' : 'bg-gray-100 text-gray-600'}`}>{c.d < 0 ? 'Forbedret' : c.d > 0 ? 'Forværret' : 'Ændret'}</span><b className="text-gray-700">{c.r.label}</b><span className="text-gray-500">{c.o.statusLabel} → {c.r.statusLabel}</span><span className="text-gray-400">{c.r.detail.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()}</span></li>
               ))}</ul>
             )}
             <details className="text-xs" data-testid="cmp-bodydiff"><summary className="cursor-pointer font-semibold text-gray-600">Ændringer i indholdet (fjernet / tilføjet)</summary>
@@ -1328,8 +1371,11 @@ export default function SeoDashboard() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: form.url }),
+        signal: AbortSignal.timeout(70000),
       })
-      const data = await res.json()
+      let data: any = null
+      try { data = await res.json() } catch { /* ikke JSON, fx timeout-side fra serveren */ }
+      if (!data) { setScrapeError(`Serveren svarede ikke med data (HTTP ${res.status}). Det er typisk en timeout hos Vercel eller Firecrawl – prøv igen om lidt.`); return }
       if (!res.ok || data.error) {
         setScrapeError(data.error ?? 'Scraping fejlede')
         return
@@ -2304,7 +2350,7 @@ export default function SeoDashboard() {
 
                 </>)}
                 {dashTab === 'foerefter' && (
-                  <CompareTab scraped={scraped} cmp={cmp} setCmp={setCmp} analyze={analyzeVersion} onUseDraft={c => { setForm(prev => ({ ...prev, pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body })); setDashTab('editor') }} />
+                  <CompareTab onSerp={kw => runSerp(kw, false)} serpBusy={serpLoading === normKw(form.targetKeyword.trim())} serpErr={serpError[normKw(form.targetKeyword.trim())] || ''} target={form.targetKeyword.trim()} semantic={form.semanticKeywords.split(',').map(x => x.trim()).filter(Boolean)} pageUrl={form.url} scraped={scraped} cmp={cmp} setCmp={setCmp} analyze={analyzeVersion} onUseDraft={c => { setForm(prev => ({ ...prev, pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body })); setDashTab('editor') }} />
                 )}
                 {dashTab === 'anbefalinger' && (<>
                 {/* Recommendations */}

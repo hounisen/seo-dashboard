@@ -605,7 +605,10 @@ function RatingCard({ testid, title, a, b, extra }: { testid: string; title: str
     </div>
   )
 }
-function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft, target, semantic, pageUrl }: {
+function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft, target, semantic, pageUrl, onSerp, serpBusy, serpErr }: {
+  onSerp: (kw: string) => void
+  serpBusy: boolean
+  serpErr: string
   target: string
   semantic: string[]
   pageUrl: string
@@ -692,7 +695,7 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft, target, semanti
               <div className="grid md:grid-cols-3 gap-3 mb-4" data-testid="cmp-ratings">
                 <RatingCard testid="rate-keywords" title="Søgeord" a={rt.kwC} b={rt.kwN} />
                 <RatingCard testid="rate-links" title="Interne links" a={rt.lkC} b={rt.lkN} extra={<div className="text-xs text-gray-500 mt-2" data-testid="rate-links-diff">{rt.ld.added.length === 0 && rt.ld.removed.length === 0 ? 'Ingen ændring i interne links.' : <>{rt.ld.added.length > 0 && <div>Tilføjet: {rt.ld.added.map(l => l.href).join(', ')}</div>}{rt.ld.removed.length > 0 && <div>Fjernet: {rt.ld.removed.map(l => l.href).join(', ')}</div>}</>}</div>} />
-                <RatingCard testid="rate-intent" title="Søgeintention" a={rt.inC} b={rt.inN} extra={<div className="text-xs text-gray-500 mt-2">{rt.inN.serpIntent ? <>SERP: {rt.inN.serpIntent}. </> : null}Tekst nu: {rt.inC.lean} → ny: {rt.inN.lean}.</div>} />
+                <RatingCard testid="rate-intent" title="Søgeintention" a={rt.inC} b={rt.inN} extra={<div className="text-xs text-gray-500 mt-2">{rt.inN.serpIntent ? <>SERP: {rt.inN.serpIntent}. </> : null}Tekst nu: {rt.inC.lean} → ny: {rt.inN.lean}.{!rt.inN.assessed && target && <div className="mt-2"><button data-testid="rate-serp-btn" disabled={serpBusy} onClick={() => onSerp(target)} className="px-2 py-1 rounded-lg bg-blue-600 text-white font-semibold disabled:bg-gray-300">{serpBusy ? 'Henter…' : 'Hent SERP for hovedsøgeord'}</button><div className="text-gray-400 mt-1">Bruger Ahrefs-enheder én gang; gemmes 24 timer.</div>{serpErr && <div className="text-red-600 mt-1">{serpErr}</div>}</div>}</div>} />
               </div>
             )}
             <p className="text-xs font-semibold text-gray-500 mb-1">Anbefalinger, der ændrer sig</p>
@@ -2347,7 +2350,7 @@ export default function SeoDashboard() {
 
                 </>)}
                 {dashTab === 'foerefter' && (
-                  <CompareTab target={form.targetKeyword.trim()} semantic={form.semanticKeywords.split(',').map(x => x.trim()).filter(Boolean)} pageUrl={form.url} scraped={scraped} cmp={cmp} setCmp={setCmp} analyze={analyzeVersion} onUseDraft={c => { setForm(prev => ({ ...prev, pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body })); setDashTab('editor') }} />
+                  <CompareTab onSerp={kw => runSerp(kw, false)} serpBusy={serpLoading === normKw(form.targetKeyword.trim())} serpErr={serpError[normKw(form.targetKeyword.trim())] || ''} target={form.targetKeyword.trim()} semantic={form.semanticKeywords.split(',').map(x => x.trim()).filter(Boolean)} pageUrl={form.url} scraped={scraped} cmp={cmp} setCmp={setCmp} analyze={analyzeVersion} onUseDraft={c => { setForm(prev => ({ ...prev, pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body })); setDashTab('editor') }} />
                 )}
                 {dashTab === 'anbefalinger' && (<>
                 {/* Recommendations */}
