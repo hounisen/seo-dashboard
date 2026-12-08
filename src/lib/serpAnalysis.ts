@@ -35,6 +35,13 @@ export interface ClassifiedResult {
   b2c: boolean
 }
 
+export const SERP_VERDICT_LABEL: Record<'primaer' | 'sekundaer' | 'fravaelg' | 'usikker', string> = {
+  primaer: 'indikator: samme sidetype dominerer',
+  sekundaer: 'indikator: delvist samme sidetype',
+  fravaelg: 'indikator: anden sidetype dominerer (ikke et fravalg)',
+  usikker: 'usikker',
+}
+
 export interface SerpAnalysis {
   keyword: string
   fetchedAt: string

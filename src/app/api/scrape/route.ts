@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { cleanMarkdown, cleanMetaDescription } from '@/lib/cleanContent'
+import { safePublicUrl, readJsonLimited } from '@/lib/inputGuard'
 
 // Giver Vercel-funktionen længere tid (Firecrawl kan være langsom på store sider)
 export const maxDuration = 60
 
 export async function POST(req: NextRequest) {
-  const { url } = await req.json()
-  if (!url) return NextResponse.json({ error: 'URL mangler' }, { status: 400 })
+  let body: any
+  try { body = await readJsonLimited(req, 20 * 1024) } catch { return NextResponse.json({ error: 'Ugyldig forespørgsel.' }, { status: 400 }) }
+  if (!body?.url) return NextResponse.json({ error: 'URL mangler' }, { status: 400 })
+  const url = safePublicUrl(body.url)
+  if (!url) return NextResponse.json({ error: 'URL skal være en offentlig adresse, der starter med http:// eller https://.' }, { status: 400 })
   const apiKey = process.env.FIRECRAWL_API_KEY
   if (!apiKey) return NextResponse.json({ error: 'FIRECRAWL_API_KEY er ikke sat' }, { status: 500 })
   const ctrl = new AbortController()

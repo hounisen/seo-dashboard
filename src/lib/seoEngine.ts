@@ -116,6 +116,7 @@ export interface FocusResult {
   uncompared: string[]
 }
 
+export interface Diagnostic { label: string; value: string; note: string }
 export interface ScoreRow {
   group: 'on-page' | 'relevans'
   label: string
@@ -160,6 +161,7 @@ export interface SeoResult {
   gscStats: { queries: number; impressions: number }
   verdict: string[]
   scoreBreakdown: ScoreRow[]
+  diagnostics: Diagnostic[]
   scoreFormula: string
   scoreScope: { included: string[]; excluded: { label: string; reason: string }[] }
   relevanceFormula: string
@@ -380,9 +382,11 @@ function assessB2B(
     const informative = a!.dominant === 'artikel'
     let v: CriterionVerdict
     if (dom < 0.5) v = 'delvist'
-    else if (informative) v = pageType === 'artikel' ? 'match' : pageType === '' ? NV : 'ikke'
-    else v = pageType === 'artikel' ? 'ikke' : 'match'
-    int = { key: 'intention', label: 'Søgeintention', verdict: v, note: `${a!.probableIntent} (${Math.round(dom * 100)} % ${KIND_LABEL[a!.dominant].toLowerCase()}).` }
+    else if (informative) v = pageType === 'artikel' ? 'match' : pageType === '' ? NV : 'delvist'
+    else v = pageType === 'artikel' ? 'delvist' : 'match'
+    // En dominerende sidetype er en indikator og medfører aldrig 'ikke match' alene – fravalg kræver din manuelle beslutning.
+    const mism = v === 'delvist' && dom >= 0.5 ? ' Indikator på mulig afvigelse fra sidetypen – ikke afgørende; en B2B-side kan med rette have et andet formål end søgebilledet. Vurdér selv.' : ''
+    int = { key: 'intention', label: 'Søgeintention', verdict: v, note: `${a!.probableIntent} (${Math.round(dom * 100)} % ${KIND_LABEL[a!.dominant].toLowerCase()}).${mism}` }
   } else if (/commercial|transactional/.test(il)) int = { key: 'intention', label: 'Søgeintention', verdict: 'delvist', note: `Foreløbigt: Ahrefs angiver «${intents}». Ikke verificeret mod SERP. ${serpState !== 'ikke-analyseret' ? noSerp : ''}` }
   else if (/informational/.test(il)) int = { key: 'intention', label: 'Søgeintention', verdict: 'delvist', note: `Foreløbigt: Ahrefs angiver «${intents}» (informativ). Ikke verificeret mod SERP.` }
   else int = { key: 'intention', label: 'Søgeintention', verdict: NV, note: `Ingen intent-data. ${noSerp}` }
@@ -595,8 +599,8 @@ export function analyzeSeo(input: SeoInput): SeoResult {
   // ── Målte facts ─────────────────────────────────────────────────────────
   const title = input.pageTitle
   const meta = input.metaDescription
-  const titleLen = gradeLength(title.length, 30, 65, 5, 12)
-  const metaLen = gradeLength(meta.length, 120, 160, 15, 12)
+  const titleLen = gradeLength(title.length, 30, 60, 10, 12)
+  const metaLen = gradeLength(meta.length, 140, 160, 20, 12)
   const titleGoodLength = titleLen.state === 'god' || titleLen.state === 'mindre'
   const metaGoodLength = metaLen.state === 'god' || metaLen.state === 'mindre'
   const lenNote = (g: LengthGrade, len: number, min: number, max: number) => g.state === 'mindre' ? ` Mindre afvigelse fra anbefalet længde (${len} tegn, anbefalet ${min}–${max}) – ikke et dokumenteret problem; kun relevant, hvis teksten alligevel redigeres.` : ''
@@ -638,9 +642,9 @@ export function analyzeSeo(input: SeoInput): SeoResult {
 
   // Title
   if (!title) {
-    recs.push(rec('title', 'Title Tag', 'optimer', 'error', 'Optimér', 'Siden har ingen title.', 'Målt i den scrapede side.', 'Uden title vælger Google selv en titel, og brugeren får intet budskab i søgeresultatet.', 'Skriv en title på 30–65 tegn, der beskriver sidens indhold.', 'problem'))
-  } else if (titleLen.state === 'afvigende') {
-    recs.push(rec('title', 'Title Tag', 'optimer', 'warn', 'Optimér', `Title er ${title.length} tegn (anbefalet 30–65).`, 'Målt tegnantal i den scrapede/redigerede title.', title.length > 65 ? 'Lange titler afkortes i søgeresultatet.' : 'Meget korte titler udnytter ikke pladsen til at beskrive indholdet.', title.length > 65 ? 'Forkort titlen, så vigtigste budskab står først.' : 'Udvid titlen med det, der præcist beskriver siden.', 'laengde'))
+    recs.push(rec('title', 'Title Tag', 'optimer', 'error', 'Optimér', 'Siden har ingen title.', 'Målt i den scrapede side.', 'Uden title vælger Google selv en titel, og brugeren får intet budskab i søgeresultatet.', 'Skriv en title på 30–60 tegn, der beskriver sidens indhold.', 'problem'))
+  } else if (title.length > 70 || title.length < 20) {
+    recs.push(rec('title', 'Title Tag', 'manuel', 'warn', 'Manuel vurdering', `Title er ${title.length} tegn (anbefalet 30–60).`, 'Målt tegnantal i den scrapede/redigerede title.', title.length > 65 ? 'Lange titler afkortes i søgeresultatet.' : 'Meget korte titler udnytter ikke pladsen til at beskrive indholdet.', title.length > 65 ? 'Forkort titlen, så vigtigste budskab står først.' : 'Udvid titlen med det, der præcist beskriver siden.', 'laengde'))
   } else if (kwActive && !titleHasKw) {
     recs.push(rec('title', 'Title Tag', 'optimer', 'warn', 'Optimér', `Det godkendte søgeord «${input.targetKeyword}» står ikke i titlen.`, 'Du har godkendt søgeordet; tekstmatch i titlen er målt.', 'Titlen er det tydeligste signal om, hvad siden handler om.', 'Overvej at placere søgeordet (eller en naturlig variant) tidligt i titlen – uden at gøre den unaturlig.', 'redaktionel'))
   } else if (titleConsistent) {
@@ -666,13 +670,13 @@ export function analyzeSeo(input: SeoInput): SeoResult {
   } else if (h2Count >= 2) {
     recs.push(rec('subheadings', 'Subheadings', 'behold', 'ok', 'Behold', `${h2Count} H2-overskrifter fundet.`, 'Talt i det scrapede indhold.', 'Indholdet er opdelt, så det er let at skimme.', 'Behold strukturen.'))
   } else if (wordCount >= 300) {
-    recs.push(rec('subheadings', 'Subheadings', 'optimer', 'warn', 'Optimér', `Kun ${h2Count} H2 på en tekst med ${wordCount} ord.`, 'Talt i det scrapede indhold.', 'Længere tekst uden underoverskrifter er sværere at skimme.', 'Del teksten op med underoverskrifter, der beskriver afsnittenes indhold.'))
+    recs.push(rec('subheadings', 'Subheadings', 'manuel', 'warn', 'Manuel vurdering', `Kun ${h2Count} H2 på en tekst med ${wordCount} ord.`, 'Talt i det scrapede indhold.', 'Længere tekst uden underoverskrifter er sværere at skimme.', 'Vurdér selv, om teksten er svær at skimme. Antal overskrifter er en observation, ikke en kvalitetsmangel.'))
   } else {
     recs.push(rec('subheadings', 'Subheadings', 'manuel', 'warn', 'Manuel vurdering', `${h2Count} H2 på en kort tekst (${wordCount} ord).`, 'Talt i det scrapede indhold.', 'Korte tekster behøver ikke nødvendigvis underoverskrifter.', 'Vurdér selv, om teksten har brug for struktur.'))
   }
 
   // Content (længde dokumenterer aldrig kvalitet alene)
-  if (wordCount < 80) {
+  if (wordCount < 80 && !isProduct) {
     recs.push(rec('content', 'Content Length', 'manuel', 'warn', 'Manuel vurdering', `Siden har ~${wordCount} ord reelt indhold.`, 'Talt efter fjernelse af links, produktkort, kontaktlinjer og skabelon.', 'Meget lidt tekst – men en kort side kan være tilstrækkelig, hvis den besvarer brugerens behov.', 'Vurdér selv, om siden besvarer brugerens spørgsmål. Tilføj kun indhold, der dækker et konkret behov.'))
   } else {
     recs.push(rec('content', 'Content Length', 'behold', 'ok', 'Behold', `Siden har ~${wordCount} ord reelt indhold.`, 'Talt efter fjernelse af links, produktkort, kontaktlinjer og skabelon.', 'Ordantal dokumenterer ikke kvalitet alene og indgår kun som en grundkontrol.', 'Ingen handling udløst af længden.'))
@@ -687,9 +691,9 @@ export function analyzeSeo(input: SeoInput): SeoResult {
 
   // Meta
   if (!meta) {
-    recs.push(rec('meta', 'Meta Description', 'optimer', 'error', 'Optimér', 'Siden har ingen meta description.', 'Ingen meta description fundet.', 'Google vælger selv et uddrag, som sjældent er optimalt.', 'Skriv en beskrivelse på 120–160 tegn, der forklarer, hvad brugeren finder.', 'problem'))
-  } else if (metaLen.state === 'afvigende') {
-    recs.push(rec('meta', 'Meta Description', 'optimer', 'warn', 'Optimér', `Meta description er ${meta.length} tegn (anbefalet 120–160).`, 'Målt tegnantal.', 'Længden påvirker, om teksten afkortes. Google vælger selv, hvilket snippet der vises, så effekten på CTR kan ikke garanteres.', meta.length > 160 ? 'Forkort beskrivelsen.' : 'Udvid beskrivelsen med en konkret fordel.', 'laengde'))
+    recs.push(rec('meta', 'Meta Description', 'optimer', 'error', 'Optimér', 'Siden har ingen meta description.', 'Ingen meta description fundet.', 'Google vælger selv et uddrag, som sjældent er optimalt.', 'Skriv en beskrivelse på 140–160 tegn, der forklarer, hvad brugeren finder.', 'problem'))
+  } else if (meta.length > 180 || meta.length < 90) {
+    recs.push(rec('meta', 'Meta Description', 'manuel', 'warn', 'Manuel vurdering', `Meta description er ${meta.length} tegn (anbefalet 140–160).`, 'Målt tegnantal.', 'Længden påvirker, om teksten afkortes. Google vælger selv, hvilket snippet der vises, så effekten på CTR kan ikke garanteres.', meta.length > 160 ? 'Forkort beskrivelsen.' : 'Udvid beskrivelsen med en konkret fordel.', 'laengde'))
   } else if (kwActive && !metaHasKw) {
     recs.push(rec('meta', 'Meta Description', 'optimer', 'warn', 'Optimér', `Det godkendte søgeord «${input.targetKeyword}» står ikke i meta description.`, 'Du har godkendt søgeordet; tekstmatch i meta er målt.', 'Fremhævede søgeord kan gøre uddraget mere relevant – men Google kan vælge et andet snippet.', 'Overvej at nævne søgeordet naturligt.', 'redaktionel'))
   } else if (metaConsistent) {
@@ -746,46 +750,47 @@ export function analyzeSeo(input: SeoInput): SeoResult {
   }
 
   // ══ SCORE (tre adskilte dele) ════════════════════════════════════════════════
-  // 1) Automatisk on-page-kontrol: kun målbare, strukturelle forhold. Ingen søgeord, ingen længdebonus.
-  const consPts = titleConsistent ? 10 : 0
-  const metaConsPts = metaConsistent ? 5 : 0
-  const contentPts = wordCount >= (isProduct ? 80 : 150) ? 10 : 0
-  const h2Pts = isProduct ? 10 : h2Count >= 2 ? 10 : h2Count >= 1 ? 5 : 0
+  // 1) Formelle on-page-kontroller: kun tilstedeværelse og konsistens. Hver relevant kontrol vægter ens (1).
+  //    Kontroller, der ikke kan vurderes (intet at sammenligne), udelades uden strafpoint.
+  //    Længde, ordantal, H2, interne links, søgeordsfrekvens og strukturerede data er diagnostiske observationer – de giver hverken point eller fradrag.
   const breakdown: ScoreRow[] = [
-    { group: 'on-page', label: 'Title til stede', earned: title ? 8 : 0, max: 8, note: title ? 'Fundet' : 'Mangler' },
-    { group: 'on-page', label: 'Title: længde 30–65 tegn', earned: titleLen.earned, max: 12, note: `${title.length} tegn${titleLen.state === 'mindre' ? ' – mindre afvigelse, delvise point' : titleLen.state === 'afvigende' ? ' – afviger tydeligt' : ''}` },
-    { group: 'on-page', label: 'Meta description til stede', earned: meta ? 8 : 0, max: 8, note: meta ? 'Fundet' : 'Mangler' },
-    { group: 'on-page', label: 'Meta: længde 120–160 tegn', earned: metaLen.earned, max: 12, note: `${meta.length} tegn${metaLen.state === 'mindre' ? ' – mindre afvigelse, delvise point' : metaLen.state === 'afvigende' ? ' – afviger tydeligt' : ''}` },
-    { group: 'on-page', label: 'H1 til stede', earned: h1Present ? 15 : 0, max: 15, note: h1Present ? 'Fundet' : 'Mangler' },
-    { group: 'on-page', label: 'Underoverskrifter', earned: h2Pts, max: 10, note: isProduct ? 'Produktside – fuld værdi' : `${h2Count} H2` },
-    { group: 'on-page', label: 'Indhold til stede', earned: contentPts, max: 10, note: `${wordCount} ord (grundkontrol, ikke kvalitetsmål)` },
-    { group: 'on-page', label: 'Interne links til stede', earned: internalLinks >= 1 ? 10 : 0, max: 10, note: `${internalLinks} fundet (grundkontrol)` },
-    { group: 'on-page', label: 'Title passer til sidens indhold', earned: consPts, max: 10, note: titleCons.total ? `${titleCons.hit}/${titleCons.total} ord genfundet` : 'Intet at sammenligne' },
-    { group: 'on-page', label: 'Meta passer til sidens indhold', earned: metaConsPts, max: 5, note: metaCons.total ? `${metaCons.hit}/${metaCons.total} ord genfundet` : 'Intet at sammenligne' },
-    { group: 'on-page', label: 'Struktureret data (bonus, kun verificeret)', earned: sdVerified ? 5 : 0, max: 5, bonus: true, note: sdVerified ? 'Verificeret og bekræftet af dig' : sdActive ? 'Manuelt oplyst, ikke verificeret – giver ingen point' : 'Ikke undersøgt – tæller hverken for eller imod' },
+    { group: 'on-page', label: 'Title til stede', earned: title ? 1 : 0, max: 1, note: title ? 'Fundet' : 'Mangler' },
+    { group: 'on-page', label: 'Meta description til stede', earned: meta ? 1 : 0, max: 1, note: meta ? 'Fundet' : 'Mangler' },
+    { group: 'on-page', label: 'H1 til stede', earned: h1Present ? 1 : 0, max: 1, note: h1Present ? 'Fundet' : 'Mangler' },
+    { group: 'on-page', label: 'Title passer til sidens indhold', earned: titleConsistent ? 1 : 0, max: 1, excluded: titleCons.total === 0, note: titleCons.total ? `${titleCons.hit}/${titleCons.total} ord genfundet` : 'Intet at sammenligne – udeladt uden strafpoint' },
+    { group: 'on-page', label: 'Meta passer til sidens indhold', earned: metaConsistent ? 1 : 0, max: 1, excluded: metaCons.total === 0, note: metaCons.total ? `${metaCons.hit}/${metaCons.total} ord genfundet` : 'Intet at sammenligne – udeladt uden strafpoint' },
   ]
-  // 2) SEO-relevans: kun for GODKENDTE søgeord. Ellers udeladt (påvirker aldrig on-page-scoren).
+  // 2) Søgeordsrelevans: dækker siden naturligt det GODKENDTE hovedsøgeord? Gentagelser belønnes ikke (1 forekomst = dækket).
   const exNote = `Udeladt – «${input.targetKeyword}» er ikke godkendt`
-  const densPts = targetCount >= 3 ? 15 : targetCount === 2 ? 11 : targetCount === 1 ? 6 : 0
   const extraCovered = extrasApproved.filter(k => countOccurrences(text, k) >= 1).length
   breakdown.push(
-    { group: 'relevans', label: 'Godkendt søgeord i title', earned: titleHasKw ? 10 : 0, max: 10, excluded: !kwActive, note: kwActive ? (titleHasKw ? 'Fundet' : 'Ikke fundet') : exNote },
-    { group: 'relevans', label: 'Godkendt søgeord i meta', earned: metaHasKw ? 8 : 0, max: 8, excluded: !kwActive, note: kwActive ? (metaHasKw ? 'Fundet' : 'Ikke fundet') : exNote },
-    { group: 'relevans', label: 'Godkendt søgeord i H1', earned: h1HasKw ? 5 : 0, max: 5, excluded: !kwActive, note: kwActive ? (h1HasKw ? 'Fundet' : 'Ikke fundet') : exNote },
-    { group: 'relevans', label: 'Godkendt søgeord i teksten', earned: densPts, max: 15, excluded: !kwActive, note: kwActive ? `${targetCount} forekomst(er) – ingen fast målværdi` : exNote },
-    { group: 'relevans', label: 'Øvrige godkendte søgeord dækket', earned: extrasApproved.length ? Math.round((extraCovered / extrasApproved.length) * 20) : 0, max: 20, excluded: !kwActive || extrasApproved.length === 0, note: extrasApproved.length ? `${extraCovered} af ${extrasApproved.length}` : 'Ingen øvrige godkendte søgeord' },
+    { group: 'relevans', label: 'Godkendt søgeord i title', earned: titleHasKw ? 1 : 0, max: 1, excluded: !kwActive, note: kwActive ? (titleHasKw ? 'Fundet' : 'Ikke fundet') : exNote },
+    { group: 'relevans', label: 'Godkendt søgeord i H1', earned: h1HasKw ? 1 : 0, max: 1, excluded: !kwActive, note: kwActive ? (h1HasKw ? 'Fundet' : 'Ikke fundet') : exNote },
+    { group: 'relevans', label: 'Godkendt søgeord i meta', earned: metaHasKw ? 1 : 0, max: 1, excluded: !kwActive, note: kwActive ? (metaHasKw ? 'Fundet' : 'Ikke fundet') : exNote },
+    { group: 'relevans', label: 'Godkendt søgeord dækket i teksten', earned: targetCount >= 1 ? 1 : 0, max: 1, excluded: !kwActive, note: kwActive ? (targetCount >= 1 ? 'Dækket – antal forekomster belønnes ikke' : 'Ikke fundet') : exNote },
+    { group: 'relevans', label: 'Øvrige godkendte søgeord dækket', earned: extraCovered, max: extrasApproved.length, excluded: !kwActive || extrasApproved.length === 0, note: extrasApproved.length ? `${extraCovered} af ${extrasApproved.length}` : 'Ingen øvrige godkendte søgeord' },
   )
   const sum = (rows: ScoreRow[]) => rows.reduce((a, r) => a + r.earned, 0)
-  const onPageRows = breakdown.filter(r => r.group === 'on-page')
-  const onPageRaw = sum(onPageRows)
-  const onPageDenom = onPageRows.filter(r => !r.bonus).reduce((a, r) => a + r.max, 0)
-  const onPageCapped = Math.min(onPageRaw, onPageDenom) // aldrig over 100 mulige point
-  const percentage = Math.min(Math.max(Math.round((onPageCapped / onPageDenom) * 100), 0), 100)
+  const onPageRows = breakdown.filter(r => r.group === 'on-page' && !r.excluded)
+  const onPageCapped = sum(onPageRows)
+  const onPageDenom = onPageRows.reduce((a, r) => a + r.max, 0)
+  const percentage = onPageDenom > 0 ? Math.round((onPageCapped / onPageDenom) * 100) : 0
   const relRows = breakdown.filter(r => r.group === 'relevans' && !r.excluded)
   const relDenom = relRows.reduce((a, r) => a + r.max, 0)
   const relevanceScore = kwActive && relDenom > 0 ? Math.round((sum(relRows) / relDenom) * 100) : null
-  const scoreFormula = `On-page-kontrol: ${onPageCapped} point af ${onPageDenom} mulige = ${percentage} % (kun automatiske, målbare kontroller)`
-  const relevanceFormula = relevanceScore === null ? 'SEO-relevans: ikke beregnet – ingen godkendt søgeord' : `SEO-relevans: ${sum(relRows)} point af ${relDenom} mulige = ${relevanceScore} % (kun for godkendte søgeord)`
+  const scoreFormula = `Formelle kontroller: ${onPageCapped} af ${onPageDenom} relevante kontroller bestået = ${percentage} % (tilstedeværelse og konsistens – ikke en samlet SEO-vurdering og ikke en forudsigelse af placeringer)`
+  const relevanceFormula = relevanceScore === null ? 'Søgeordsdækning: ikke beregnet – ingen godkendt søgeord' : `Søgeordsdækning: ${sum(relRows)} af ${relDenom} kontroller bestået = ${relevanceScore} % (kun godkendte søgeord; gentagelser belønnes ikke)`
+  // 3) Diagnostiske observationer (ingen point, ingen fradrag)
+  const dens = wordCount > 0 ? (targetCount / wordCount) * 100 : 0
+  const diagnostics: Diagnostic[] = [
+    { label: 'Title-længde', value: `${title.length} tegn`, note: 'Redaktionel retningslinje: højst 60 tegn for nye titles. Velfungerende eksisterende titles ændres ikke alene pga. mindre længdeafvigelser.' },
+    { label: 'Meta-længde', value: `${meta.length} tegn`, note: 'Retningslinje: ca. 140–160 tegn, når indholdet naturligt tillader det. Længde er ikke en rankingfaktor.' },
+    { label: 'Ordantal', value: `${wordCount} ord`, note: isProduct ? 'Produktside: en kort side med præcise specifikationer er ikke dårligere end en lang.' : 'Observation. Ordantal dokumenterer ikke kvalitet.' },
+    { label: 'H2-overskrifter', value: String(h2Count), note: 'Observation. Der er intet minimumskrav til antal overskrifter.' },
+    { label: 'Interne links i hovedindholdet', value: String(internalLinks), note: 'Observation. Menu- og footer-links indgår ikke i scrapet indhold, så siden kan have flere. Relevans vurderes ikke.' },
+    { label: 'Hovedsøgeord – forekomster', value: kwActive ? `${targetCount} (${dens.toLocaleString('da-DK', { maximumFractionDigits: 1 })} % af ordene)` : 'ikke godkendt', note: 'Observation. Gentagelser og søgeordstæthed er ikke et kvalitetsmål.' },
+    { label: 'Strukturerede data', value: sdVerified ? `verificeret: ${sdTypes.join(', ')}` : sdActive ? 'manuelt oplyst, ikke verificeret' : 'ikke undersøgt', note: 'Indgår ikke i den redaktionelle vurdering. Ikke verificeret ≠ fejl.' },
+  ]
 
   // 3) Potentiale (GSC)
   const potMeta = performance.currentLabel ? { url: input.url, period: performance.currentLabel } : input.gscMeta
@@ -889,7 +894,7 @@ export function analyzeSeo(input: SeoInput): SeoResult {
 
   return {
     score: onPageCapped,
-    maxScore: 100,
+    maxScore: onPageDenom,
     percentage,
     keywords: keywordResults,
     recommendations: recs,
@@ -911,13 +916,14 @@ export function analyzeSeo(input: SeoInput): SeoResult {
     gscStats: { queries: potential.queries, impressions: potential.impressions },
     verdict,
     scoreBreakdown: breakdown,
+    diagnostics,
     scoreFormula,
     scoreScope: {
-      included: breakdown.filter(r => r.group === 'on-page' && !r.bonus).map(r => `${r.label} (maks. ${r.max})`),
+      included: breakdown.filter(r => r.group === 'on-page' && !r.excluded).map(r => r.label),
       excluded: [
-        ...(sdVerified ? [] : [{ label: 'Struktureret data (bonus, +5)', reason: sdActive ? 'Kun manuelt oplyst – bonus kræver, at du bekræfter verificering' : 'Ikke undersøgt' }]),
-        { label: 'Søgeordsrelevans', reason: kwActive ? 'Beregnes separat som SEO-relevans' : 'Intet godkendt søgeord' },
-        { label: 'SERP-, B2B- og GSC-vurderinger', reason: 'Indgår ikke i on-page-scoren – de påvirker kun anbefalinger og søgeordsstatus' },
+        ...diagnostics.map(d => ({ label: d.label, reason: 'Diagnostisk observation – hverken point eller fradrag' })),
+        { label: 'Søgeordsdækning', reason: kwActive ? 'Beregnes separat' : 'Intet godkendt søgeord' },
+        { label: 'SERP-, B2B- og GSC-vurderinger', reason: 'Indgår ikke i kontrollerne – de påvirker kun anbefalinger og søgeordsstatus' },
       ],
     },
     relevanceFormula,

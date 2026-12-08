@@ -22,6 +22,7 @@ async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
 }
 
 export async function readDocumentXml(buf: ArrayBuffer): Promise<string> {
+  if (buf.byteLength > 15 * 1024 * 1024) throw new Error('Word-filen er for stor (maks. 15 MB).')
   const u8 = new Uint8Array(buf), dv = new DataView(buf)
   if (u8.length < 22 || dv.getUint32(0, true) !== 0x04034b50) throw new Error('Filen er ikke en gyldig .docx-fil (Word-dokument).')
   let eocd = -1
@@ -36,6 +37,7 @@ export async function readDocumentXml(buf: ArrayBuffer): Promise<string> {
     const off = dv.getUint32(p + 42, true)
     const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nlen))
     if (name === 'word/document.xml') {
+      if (dv.getUint32(p + 24, true) > 40 * 1024 * 1024) throw new Error('Word-dokumentets tekst er for stor til at blive importeret.')
       const lnlen = dv.getUint16(off + 26, true), lelen = dv.getUint16(off + 28, true)
       const start = off + 30 + lnlen + lelen
       const raw = u8.subarray(start, start + csize)

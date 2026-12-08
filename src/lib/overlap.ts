@@ -488,3 +488,14 @@ export function analyzeOverlap(args: {
     : `${out.length} søgeord med flere URL'er inkl. denne side – heraf ${activeCount} med aktuelle eksponeringer på mindst to URL'er og ${n('historisk')} kun historisk: ${n('legitimt')} legitimt (varianter), ${n('uhensigtsmaessigt')} muligt uhensigtsmæssigt, ${n('mulig-kannibalisering')} mulig kannibalisering, ${n('begraenset') + n('utilstraekkeligt')} med for få data eller begrænset betydning.`
   return { available: true, period: { current: curLabel, previous: prevLabel, status: info?.status ?? 'ingen' }, keywords: out, otherOverlapCount: otherOverlap, sources: { gsc: gscSrc, ahrefs: ah.length ? { rows: ah.length, withPrevCurr: ah.filter(x => x.prevUrl || x.currUrl).length } : null }, notes, summary }
 }
+
+// Fire adskilte niveauer: observation → potentiel konflikt → dokumenteret negativ udvikling → anbefalet handling.
+export function overlapLayers(k: OverlapKeyword): { observed: string; potential: string; documented: string; action: string } {
+  const active = k.urls.filter(u => u.status === 'aktuel').length
+  const observed = `${k.urls.length} URL'er har registreret synlighed på søgeordet (${active} i aktuel periode). Det er en observation – ikke i sig selv et problem.`
+  const potentialFlag = k.classification === 'mulig-kannibalisering' || k.classification === 'uhensigtsmaessigt'
+  const potential = potentialFlag ? 'Ja – overlappet kan være en konflikt, men sidernes formål og intention er ikke læst.' : k.classification === 'legitimt' ? 'Nej – ligner normalt overlap mellem produktvarianter.' : 'Ingen indikation på konflikt i de indlæste data.'
+  const documented = k.switchEvidence ? `Muligt skift i rangerende URL: ${k.switchEvidence}` : 'Ikke dokumenteret – data viser ingen påvist negativ udvikling eller uhensigtsmæssigt URL-valg.'
+  const action = potentialFlag ? 'UNDERSØG manuelt (indhold, intention, produktmatch). Ingen automatisk anbefaling om redirect, canonical eller sammenlægning.' : 'INGEN HANDLING'
+  return { observed, potential, documented, action }
+}

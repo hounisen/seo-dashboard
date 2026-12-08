@@ -2,12 +2,15 @@
 
 import { useState, useCallback, useEffect, useMemo } from 'react'
 import { analyzeSeo, SeoInput, SeoResult, KeywordStatus, containsKeyword, toPlainText, expectedCtr, normKw, KwStatus } from '@/lib/seoEngine'
-import { parseGscQueryPage, parseAhrefsUrls, buildPerformance, Performance, PeriodInfo, normUrl, OVERLAP_LABEL, GscPageRow, GscPageParse, AhrefsUrlRow, OverlapResult } from '@/lib/overlap'
+import { parseGscQueryPage, parseAhrefsUrls, buildPerformance, Performance, PeriodInfo, normUrl, OVERLAP_LABEL, GscPageRow, GscPageParse, AhrefsUrlRow, OverlapResult, overlapLayers } from '@/lib/overlap'
 import { buildBrief } from '@/lib/suggestBrief'
-import { buildActionPlan, PlanEntry, ExaminedInfo } from '@/lib/actionPlan'
+import { buildActionPlan, PlanEntry, ExaminedInfo, Relevance } from '@/lib/actionPlan'
 import { parseDocx } from '@/lib/docxImport'
 import { rateKeywords, rateInternalLinks, rateIntent, linkDiff, type Rating } from '@/lib/versionCompare'
-import { SerpData, PageTypeInput, KIND_LABEL } from '@/lib/serpAnalysis'
+import { SerpData, PageTypeInput, KIND_LABEL, SERP_VERDICT_LABEL } from '@/lib/serpAnalysis'
+import FollowUp from './FollowUp'
+import { buildDataQuality, type DataQuality } from '@/lib/dataQuality'
+import { PAGE_TYPE_LABEL, PAGE_TYPE_FOCUS, suggestPageType } from '@/lib/pageType'
 
 // ── Types ────────────────────────────────────────────────────────────────────
 interface FormState {
@@ -460,7 +463,7 @@ function AhrefsPreview({ data }: { data: AhrefsRow[] }) {
 }
 
 // ── Tekstforslag (Claude API, kun efter manuel anmodning) ─────────────────────
-interface Suggestion { element: string; current: string; proposed: string; reason: string; observation?: string; judgement?: string; evidence: string; source: string; placement: string }
+interface Suggestion { element: string; current: string; proposed: string; reason: string; observation?: string; judgement?: string; evidence: string; source: string; placement: string; verify?: string[]; isAddition?: boolean; urlVerified?: boolean }
 interface SuggItem extends Suggestion { state: 'ny' | 'anvendt' | 'afvist'; draft: string }
 interface SuggDebug { [k: string]: unknown }
 interface SuggText { text: string; kind: string; message: string; at: string; debug?: SuggDebug }
@@ -533,6 +536,79 @@ function PerformancePanel({ perf }: { perf: Performance }) {
   )
 }
 
+function OverviewCard({ result, form, dq, goTo }: { result: SeoResult; form: FormState; dq: DataQuality; goTo: (t: string) => void }) {
+  const [workStatus, setWorkStatus] = useState('AFVENTER')
+  useEffect(() => { try { const r = JSON.parse(localStorage.getItem(WORK_KEY) || '{}'); setWorkStatus(r[suggKey(form.url)]?.status || 'AFVENTER') } catch { /* ingen */ } }, [form.url])
+  const n = (x: number) => x.toLocaleString('da-DK')
+  const kw = form.targetKeyword.trim()
+  const kwState = result.keywords.length ? (result.focus.candidates.find(c => normKw(c.keyword) === normKw(kw))?.status ?? 'afventer') : 'afventer'
+  const serp = kw ? result.serpAnalyses[normKw(kw)] : undefined
+  const cand = result.focus.candidates.find(c => normKw(c.keyword) === normKw(kw))
+  const perf = result.performance
+  const cur = perf.totals.cur, prev = perf.totals.prev
+  const blocked = perf.status === 'valideringsfejl'
+  const wpos = (sel: (r: typeof perf.rows[0]) => { impressions: number; position: number | null } | null) => { const xs = perf.rows.map(sel).filter((v): v is { impressions: number; position: number | null } => !!v && v.position != null && v.impressions > 0); const w = xs.reduce((a, v) => a + v.impressions, 0); return w > 0 ? xs.reduce((a, v) => a + (v.position as number) * v.impressions, 0) / w : null }
+  const posCur = wpos(r => r.cur), posPrev = wpos(r => r.prev)
+  const ctr = (t: { clicks: number; impressions: number } | null) => (t && t.impressions > 0 ? `${(t.clicks / t.impressions * 100).toLocaleString('da-DK', { maximumFractionDigits: 2 })} %` : '–')
+  const fig = (label: string, c: string, p: string | null) => (<div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">{label}</div><div className="text-lg font-bold text-gray-800">{blocked ? '–' : c}</div>{p && !blocked && <div className="text-xs text-gray-400">før: {p}</div>}</div>)
+  const critical = [
+    ...(dq.critical ? [dq.headline] : []),
+    ...result.recommendations.filter(r => r.status === 'error').map(r => `${r.label}: ${r.observation}`),
+  ]
+  const top = result.recommendations.filter(r => r.verdict === 'optimer').slice(0, 3)
+  const checks = result.scoreBreakdown.filter(r => r.group === 'on-page' && !r.excluded)
+  return (
+    <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 space-y-4" data-testid="overview-card">
+      <p className="text-xs font-bold tracking-widest uppercase text-gray-400">Overblik</p>
+      <div className="grid md:grid-cols-3 gap-3 text-sm">
+        <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Sidetype</div><div className="font-semibold text-gray-800">{PAGE_TYPE_LABEL[form.pageType]}</div><div className="text-xs text-gray-400">{form.pageType ? '' : 'Ikke angivet – vælg under Optimering'}</div></div>
+        <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Primært søgeord</div><div className="font-semibold text-gray-800">{kw || '–'}</div><div className="text-xs text-gray-400">{kwState === 'godkendt' ? 'godkendt' : 'ikke godkendt (afventer din beslutning)'}</div></div>
+        <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Søgeintention og B2B-relevans</div><div className="font-semibold text-gray-800">{serp && serp.status === 'ok' ? serp.probableIntent : 'ikke verificeret (ingen SERP-data)'}</div><div className="text-xs text-gray-400">B2B: {cand ? cand.b2b.overall.toLowerCase() : 'ikke vurderet'}</div></div>
+      </div>
+      <div>
+        <p className="text-xs font-semibold text-gray-500 mb-1">GSC for denne URL {perf.currentLabel ? `(${perf.currentLabel}${perf.previousLabel ? ` mod ${perf.previousLabel}` : ''})` : ''}</p>
+        {perf.status === 'ingen' ? <p className="text-xs text-gray-400">Ingen GSC-data indlæst for siden.</p> : blocked ? <p className="text-xs text-red-600 font-semibold">Datavalideringsfejl – GSC-tal vises ikke.</p> : (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {fig('Klik', cur ? n(cur.clicks) : '–', prev ? n(prev.clicks) : null)}
+            {fig('Visninger', cur ? n(cur.impressions) : '–', prev ? n(prev.impressions) : null)}
+            {fig('CTR', ctr(cur), prev ? ctr(prev) : null)}
+            {fig('Placering (vægtet)', posCur != null ? posCur.toLocaleString('da-DK', { maximumFractionDigits: 1 }) : '–', posPrev != null ? posPrev.toLocaleString('da-DK', { maximumFractionDigits: 1 }) : null)}
+          </div>
+        )}
+      </div>
+      {critical.length > 0 && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700" data-testid="critical-problems"><b>Kritiske problemer</b><ul className="list-disc ml-4 mt-1">{critical.map((c, i) => <li key={i}>{c}</li>)}</ul></div>
+      )}
+      <div data-testid="top-recs">
+        <p className="text-xs font-semibold text-gray-500 mb-1">{top.length > 0 ? `De vigtigste anbefalinger (${top.length} af højst 3)` : 'Anbefaling'}</p>
+        {top.length === 0 ? <p className="text-sm text-emerald-700 bg-emerald-50 rounded-lg px-3 py-2">BEHOLD – ingen dokumenteret forbedringsmulighed i de undersøgte forhold. Lad det, der virker, være i fred.</p> : (
+          <ol className="list-decimal ml-5 space-y-1 text-sm text-gray-700">{top.map(r => <li key={r.id}><b>{r.label}:</b> {r.observation} <span className="text-gray-500">→ {r.action}</span></li>)}</ol>
+        )}
+        <button onClick={() => goTo('optimering')} className="mt-2 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold">Gå til Optimering</button>
+      </div>
+      <div className="flex flex-wrap gap-4 text-xs text-gray-600">
+        <span>Arbejdsstatus: <b data-testid="overview-work">{workStatus}</b></span>
+        <span>Formelle kontroller: <b>{checks.reduce((a, r) => a + r.earned, 0)} af {checks.reduce((a, r) => a + r.max, 0)}</b> bestået <span className="text-gray-400">(tilstedeværelse og konsistens – ikke en samlet SEO-score)</span></span>
+      </div>
+      <DataQualityPanel dq={dq} compact />
+    </div>
+  )
+}
+function DataQualityPanel({ dq, compact }: { dq: DataQuality; compact?: boolean }) {
+  if (!dq.available) return null
+  const cls: Record<string, string> = { ok: 'text-emerald-600', ukendt: 'text-gray-400', advarsel: 'text-amber-600', fejl: 'text-red-600' }
+  const body = (
+    <table className="w-full text-xs mt-2"><tbody>{dq.items.map((i, k) => (
+      <tr key={k} className="border-t border-gray-50 align-top"><td className="py-1 pr-3 font-medium text-gray-700 whitespace-nowrap">{i.label}</td><td className={`pr-3 ${cls[i.status]}`}>{i.value}</td><td className="text-gray-400">{i.note}</td></tr>
+    ))}</tbody></table>
+  )
+  return (
+    <div data-testid="data-quality" className={`rounded-xl border px-3 py-2 text-xs ${dq.critical ? 'border-red-200 bg-red-50 text-red-700' : 'border-gray-100 bg-gray-50 text-gray-600'}`}>
+      <b>Datagrundlag:</b> {dq.headline}
+      {compact ? <details className="mt-1"><summary className="cursor-pointer font-semibold">Se datakvalitet</summary>{body}</details> : body}
+    </div>
+  )
+}
 function OverlapPanel({ overlap, gscDataNote }: { overlap: OverlapResult; gscDataNote: string }) {
   const color: Record<string, string> = { legitimt: 'bg-emerald-100 text-emerald-700', uhensigtsmaessigt: 'bg-amber-100 text-amber-700', 'mulig-kannibalisering': 'bg-orange-100 text-orange-700', begraenset: 'bg-gray-100 text-gray-600', utilstraekkeligt: 'bg-gray-100 text-gray-600', ingen: 'bg-gray-100 text-gray-600' }
   const g = overlap.sources.gsc, a = overlap.sources.ahrefs
@@ -569,6 +645,14 @@ function OverlapPanel({ overlap, gscDataNote }: { overlap: OverlapResult; gscDat
                 </tbody>
               </table>
             </div>
+            {(() => { const L = overlapLayers(k); return (
+              <div className="mt-2 text-xs grid md:grid-cols-2 gap-x-4 gap-y-1" data-testid="overlap-layers">
+                <div><b className="text-gray-500">1 · Observeret overlap:</b> {L.observed}</div>
+                <div><b className="text-gray-500">2 · Potentiel konflikt:</b> {L.potential}</div>
+                <div><b className="text-gray-500">3 · Dokumenteret udvikling:</b> {L.documented}</div>
+                <div><b className="text-gray-500">4 · Anbefalet handling:</b> {L.action}</div>
+              </div>
+            ) })()}
             <ul className="mt-2 text-xs text-gray-600 list-disc ml-4">{k.reasons.map((r, i) => <li key={i}>{r}</li>)}{k.switchEvidence && <li>{k.switchEvidence}</li>}</ul>
             <p className="mt-2 text-xs font-semibold text-gray-500">Usikkerhed</p>
             <ul className="text-xs text-gray-500 list-disc ml-4">{k.uncertainty.map((r, i) => <li key={i}>{r}</li>)}</ul>
@@ -585,19 +669,15 @@ function OverlapPanel({ overlap, gscDataNote }: { overlap: OverlapResult; gscDat
 interface CmpState { title: string; meta: string; h1: string; body: string; fileName: string; warnings: string[]; notInFile: string[]; ready: boolean }
 const RANK: Record<string, number> = { ok: 0, neutral: 0, warn: 1, error: 2 }
 function RatingCard({ testid, title, a, b, extra }: { testid: string; title: string; a: Rating; b: Rating; extra?: React.ReactNode }) {
-  const fmt = (x: number | null) => (x === null ? 'ikke vurderet' : `${x} %`)
-  const d = a.score !== null && b.score !== null ? b.score - a.score : null
-  const rowsOf = (r: Rating) => r.rows
   return (
     <div className="bg-gray-50 rounded-xl p-3" data-testid={testid}>
       <div className="text-xs text-gray-400">{title}</div>
-      <div className="text-lg font-bold" data-testid={testid + '-score'}>{fmt(a.score)} → {fmt(b.score)}</div>
-      {d !== null && <div className="text-xs text-gray-500">{d === 0 ? '±0' : (d > 0 ? '+' : '') + d} point</div>}
+      <div className="text-sm font-bold" data-testid={testid + '-score'}>{a.summary} → {b.summary}</div>
       {extra}
       {b.rows.length > 0 && (
-        <details className="text-xs mt-2"><summary className="cursor-pointer font-semibold text-gray-600">Se checkliste</summary>
-          <table className="w-full mt-1"><tbody>{rowsOf(b).map((r, i) => { const o = a.rows[i]; return (
-            <tr key={i} className="border-t border-gray-100 align-top"><td className="py-1 pr-2 text-gray-700">{r.label}{r.note ? <div className="text-gray-400">{r.note}</div> : null}</td><td className="whitespace-nowrap text-gray-500">{o ? o.earned : '–'} → <b className={o && r.earned > o.earned ? 'text-emerald-700' : o && r.earned < o.earned ? 'text-red-600' : ''}>{r.earned}</b> / {r.max}</td></tr>
+        <details className="text-xs mt-2"><summary className="cursor-pointer font-semibold text-gray-600">Se detaljer</summary>
+          <table className="w-full mt-1"><tbody>{b.rows.map((r, i) => { const o = a.rows[i]; const ic = (x: boolean | null | undefined) => x === true ? '✓' : x === false ? '✗' : '·'; return (
+            <tr key={i} className="border-t border-gray-100 align-top"><td className="py-1 pr-2 text-gray-700">{r.label}{r.note ? <div className="text-gray-400">{r.note}</div> : null}</td><td className="whitespace-nowrap text-gray-500">{ic(o?.ok)} → <b className={r.ok === true ? 'text-emerald-700' : r.ok === false ? 'text-red-600' : ''}>{ic(r.ok)}</b></td></tr>
           ) })}</tbody></table>
         </details>
       )}
@@ -627,6 +707,7 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft, target, semanti
     setErr('')
     try {
       if (!/\.docx$/i.test(f.name)) { setErr('Vælg en Word-fil (.docx).'); return }
+      if (f.size > 15 * 1024 * 1024) { setErr('Word-filen er for stor (maks. 15 MB).'); return }
       const v = await parseDocx(await f.arrayBuffer())
       const notInFile = [v.title === null ? 'Title' : '', v.meta === null ? 'Meta description' : '', v.h1 === null ? 'H1' : ''].filter(Boolean)
       setCmp({ ...cmp, title: v.title ?? scraped.pageTitle, meta: v.meta ?? scraped.metaDescription, h1: v.h1 ?? scraped.h1, body: v.body || scraped.bodyContent, fileName: f.name, warnings: v.warnings, notInFile, ready: true })
@@ -686,16 +767,16 @@ function CompareTab({ scraped, cmp, setCmp, analyze, onUseDraft, target, semanti
           <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-3">Hvad ændringen betyder (on-page)</p>
           {!changed ? <p className="text-sm text-gray-500" data-testid="cmp-nochange">Den nye version er identisk med den nuværende. Upload en Word-fil eller ret i felterne.</p> : (<>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center mb-4">
-              <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">On-page-score</div><div className="text-lg font-bold" data-testid="cmp-score">{cur.percentage}% → {neu.percentage}%</div><div className="text-xs text-gray-500">{delta(cur.percentage, neu.percentage)} point</div></div>
+              <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Formelle kontroller (bestået)</div><div className="text-lg font-bold" data-testid="cmp-score">{cur.score}/{cur.maxScore} → {neu.score}/{neu.maxScore}</div><div className="text-xs text-gray-500">Ikke dokumentation for SEO-effekt</div></div>
               <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Ord</div><div className="text-lg font-bold">{n(wc)} → {n(wn)}</div><div className="text-xs text-gray-500">{delta(wc, wn)}</div></div>
               <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">H2-overskrifter</div><div className="text-lg font-bold">{h2(scraped.bodyContent)} → {h2(cmp.body)}</div></div>
               <div className="bg-gray-50 rounded-xl p-3"><div className="text-xs text-gray-400">Hovedsøgeord i teksten</div><div className="text-lg font-bold">{cur.targetKeywordCount} → {neu.targetKeywordCount}</div><div className="text-xs text-gray-500">semantiske: {cur.semanticKeywordsCovered}/{cur.semanticKeywordsTotal} → {neu.semanticKeywordsCovered}/{neu.semanticKeywordsTotal}</div></div>
             </div>
             {rt && (
               <div className="grid md:grid-cols-3 gap-3 mb-4" data-testid="cmp-ratings">
-                <RatingCard testid="rate-keywords" title="Søgeord" a={rt.kwC} b={rt.kwN} />
-                <RatingCard testid="rate-links" title="Interne links" a={rt.lkC} b={rt.lkN} extra={<div className="text-xs text-gray-500 mt-2" data-testid="rate-links-diff">{rt.ld.added.length === 0 && rt.ld.removed.length === 0 ? 'Ingen ændring i interne links.' : <>{rt.ld.added.length > 0 && <div>Tilføjet: {rt.ld.added.map(l => l.href).join(', ')}</div>}{rt.ld.removed.length > 0 && <div>Fjernet: {rt.ld.removed.map(l => l.href).join(', ')}</div>}</>}</div>} />
-                <RatingCard testid="rate-intent" title="Søgeintention" a={rt.inC} b={rt.inN} extra={<div className="text-xs text-gray-500 mt-2">{rt.inN.serpIntent ? <>SERP: {rt.inN.serpIntent}. </> : null}Tekst nu: {rt.inC.lean} → ny: {rt.inN.lean}.{!rt.inN.assessed && target && <div className="mt-2"><button data-testid="rate-serp-btn" disabled={serpBusy} onClick={() => onSerp(target)} className="px-2 py-1 rounded-lg bg-blue-600 text-white font-semibold disabled:bg-gray-300">{serpBusy ? 'Henter…' : 'Hent SERP for hovedsøgeord'}</button><div className="text-gray-400 mt-1">Bruger Ahrefs-enheder én gang; gemmes 24 timer.</div>{serpErr && <div className="text-red-600 mt-1">{serpErr}</div>}</div>}</div>} />
+                <RatingCard testid="rate-keywords" title="Søgeordsdækning" a={rt.kwC} b={rt.kwN} />
+                <RatingCard testid="rate-links" title="Interne links (observation)" a={rt.lkC} b={rt.lkN} extra={<div className="text-xs text-gray-500 mt-2" data-testid="rate-links-diff">{rt.ld.added.length === 0 && rt.ld.removed.length === 0 ? 'Ingen ændring i interne links.' : <>{rt.ld.added.length > 0 && <div>Tilføjet: {rt.ld.added.map(l => l.href).join(', ')}</div>}{rt.ld.removed.length > 0 && <div>Fjernet: {rt.ld.removed.map(l => l.href).join(', ')}</div>}</>}</div>} />
+                <RatingCard testid="rate-intent" title="Søgeintention (indikator)" a={rt.inC} b={rt.inN} extra={<div className="text-xs text-gray-500 mt-2">{rt.inN.serpIntent ? <>SERP: {rt.inN.serpIntent}. </> : null}Tekstretning nu: {rt.inC.lean} → ny: {rt.inN.lean}.{!rt.inN.assessed && target && <div className="mt-2"><button data-testid="rate-serp-btn" disabled={serpBusy} onClick={() => onSerp(target)} className="px-2 py-1 rounded-lg bg-blue-600 text-white font-semibold disabled:bg-gray-300">{serpBusy ? 'Henter…' : 'Hent SERP for hovedsøgeord'}</button><div className="text-gray-400 mt-1">Bruger Ahrefs-enheder én gang; gemmes 24 timer.</div>{serpErr && <div className="text-red-600 mt-1">{serpErr}</div>}</div>}</div>} />
               </div>
             )}
             <p className="text-xs font-semibold text-gray-500 mb-1">Anbefalinger, der ændrer sig</p>
@@ -726,7 +807,8 @@ const ACTION_STYLE: Record<string, string> = { 'BEHOLD': 'bg-emerald-100 text-em
 type WorkStatus = 'AFVENTER' | 'I GANG' | 'UDFØRT' | 'FRAVALGT'
 interface WorkEntry { status: WorkStatus; doneAt?: string; updatedAt: string }
 const WORK_KEY = 'seoActionStatus'
-function ActionPlanView({ plan, suggStore, open, setOpen, loading, errors, onLoad, work, onWork }: {
+function ActionPlanView({ plan, suggStore, open, setOpen, loading, errors, onLoad, work, onWork, onRelevance }: {
+  onRelevance: (key: string, v: Relevance | '') => void
   plan: ReturnType<typeof buildActionPlan>
   suggStore: Record<string, SuggSet>
   open: string
@@ -762,7 +844,7 @@ function ActionPlanView({ plan, suggStore, open, setOpen, loading, errors, onLoa
                   <button onClick={() => setOpen(isOpen ? '' : e.key)} className="w-full text-left px-3 py-2.5" aria-expanded={isOpen}>
                     <div className="flex flex-wrap items-center gap-2">
                       <span data-testid="plan-action" className={`text-xs font-bold px-2 py-0.5 rounded-full ${ACTION_STYLE[e.action]}`}>{e.action}</span>
-                      <span className="text-xs text-gray-500">Prioritet: <b data-testid="plan-priority">{e.priority}</b></span>
+                      <span className="text-xs text-gray-500">Prioritet: <b data-testid="plan-priority">{e.priority.toUpperCase()}</b></span>
                       <span data-testid="plan-doc" className={`text-xs font-bold px-2 py-0.5 rounded-full ${e.documentation === 'verificeret' ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-500'}`}>{e.documentation}</span>
                       {e.isActive && <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-blue-600 text-white">Analyseret URL</span>}
                       {e.variantOfActive && <span className="text-xs px-2 py-0.5 rounded-full bg-gray-100 text-gray-500">produktvariant</span>}
@@ -777,6 +859,11 @@ function ActionPlanView({ plan, suggStore, open, setOpen, loading, errors, onLoa
                     const w = work[suggKey(e.url)] ?? { status: 'AFVENTER' as WorkStatus, updatedAt: '' }
                     return (
                       <div className="px-3 pb-2 flex flex-wrap items-center gap-2 text-xs" data-testid="plan-work">
+                        <label className="text-gray-500">Strategisk relevans (manuelt)</label>
+                        <select data-testid="plan-relevance" value={e.relevance ?? ''} onChange={ev => onRelevance(e.key, ev.target.value as Relevance | '')} className="border border-gray-200 rounded-lg px-2 py-1">
+                          <option value="">ikke angivet</option><option value="høj">HØJ</option><option value="mellem">MELLEM</option><option value="lav">LAV</option>
+                        </select>
+                        <span className="text-gray-400">Arbejdsindsats: {e.effort}</span>
                         <label className="text-gray-500">Status</label>
                         <select data-testid="plan-status" value={w.status} onChange={ev => { const st = ev.target.value as WorkStatus; onWork(suggKey(e.url), { status: st, doneAt: st === 'UDFØRT' ? (w.doneAt || new Date().toISOString().slice(0, 10)) : w.doneAt, updatedAt: new Date().toISOString() }) }} className="border border-gray-200 rounded-lg px-2 py-1">
                           {(['AFVENTER', 'I GANG', 'UDFØRT', 'FRAVALGT'] as WorkStatus[]).map(x => <option key={x} value={x}>{x}</option>)}
@@ -811,6 +898,8 @@ function ActionPlanView({ plan, suggStore, open, setOpen, loading, errors, onLoa
                               {it.observation && <p className="mt-1 text-gray-600"><b>Observation:</b> {it.observation}</p>}
                               <p className="text-gray-600"><b>Vurdering:</b> {it.judgement || it.reason}</p>
                               <p className="text-gray-400">Grundlag: {it.source}</p>
+                              {it.verify && it.verify.length > 0 && <div className="mt-1 bg-red-50 border border-red-100 rounded px-2 py-1 text-red-800"><b>SKAL VERIFICERES:</b> {it.verify.join(' ')}</div>}
+                              {it.isAddition && <p className="text-blue-700 font-semibold">TILFØJELSE – ikke eksisterende tekst</p>}
                             </div>
                           ))}
                           {set.warnings && set.warnings.length > 0 && <ul className="text-amber-700 list-disc ml-4">{set.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>}
@@ -876,6 +965,8 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
 
   const makePayload = (res: SeoResult, brief: ReturnType<typeof buildBrief>, src: { url: string; pageType: string; targetKeyword: string; approved: boolean; title: string; meta: string; h1: string; body: string }, crossUrl: boolean) => ({
     brief,
+    knownUrls: Array.from(new Set([...(gscPages ?? []).map(r => r.page), ...(ahrefsUrls ?? []).reduce((a: string[], r) => a.concat([r.currUrl, r.prevUrl, r.lastUrl], r.otherUrls), []), ...Array.from((src.body.match(/\]\(([^)\s]+)/g) || [])).map(x => x.slice(2)), src.url].filter(Boolean))).slice(0, 600),
+    competitors: Array.from(new Set(Object.values(res.serpAnalyses).reduce((a: string[], x) => a.concat(x.results.map(r => (r.url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0].split('.')[0] || ''))), []).filter(d => d && !/hounisen/i.test(d)))),
     ...(crossUrl ? { crossUrl: true } : {}),
     url: src.url, pageType: src.pageType, businessContext: form.businessContext,
     targetKeyword: src.targetKeyword, keywordApproved: src.approved,
@@ -903,15 +994,18 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
     examined[normUrl(set.url)] = { hasItems: set.items.length > 0, behold: set.behold ? !!set.behold.behold : null, reason: set.behold?.reason ?? '', itemCount: set.items.length }
   })
   const pageText = [form.pageTitle, form.metaDescription, form.h1, toPlainText(form.bodyContent)].join(' ')
+  const [relevance, setRelevance] = useState<Record<string, Relevance>>({})
+  useEffect(() => { try { const r = localStorage.getItem('seoRelevance'); if (r) setRelevance(JSON.parse(r)) } catch { /* ingen */ } }, [])
+  const onRelevance = (k: string, v: Relevance | '') => setRelevance(prev => { const next = { ...prev }; if (v) next[k] = v; else delete next[k]; try { localStorage.setItem('seoRelevance', JSON.stringify(next)) } catch { /* ignorer */ } return next })
   const examinedSig = JSON.stringify(examined)
   // Genbrug beregnet brief og plan, så faneskift og tastetryk ikke giver genberegning
   const brief0 = useMemo(() => buildBrief(result, pageText), [result, pageText])
   const plan = useMemo(() => buildActionPlan({
     pageUrl: form.url, gscPages, periodInfo: gscPagesMeta?.periodInfo, validationError: gscValidationError || undefined, ahrefsUrls,
     overlap: result.overlap, brief: brief0,
-    activeContentLoaded: !!form.pageTitle && form.bodyContent.trim().length > 0, examined,
+    activeContentLoaded: !!form.pageTitle && form.bodyContent.trim().length > 0, examined, relevance,
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [form.url, gscPages, gscPagesMeta, gscValidationError, ahrefsUrls, result, brief0, form.pageTitle, form.bodyContent, examinedSig])
+  }), [relevance, form.url, gscPages, gscPagesMeta, gscValidationError, ahrefsUrls, result, brief0, form.pageTitle, form.bodyContent, examinedSig])
   // Arbejdsstatus pr. handling (URL): gemmes i browseren og ændres kun manuelt – aldrig af, at et forslag anvendes i kladden
   const [work, setWork] = useState<Record<string, WorkEntry>>({})
   useEffect(() => { try { const r = localStorage.getItem(WORK_KEY); if (r) setWork(JSON.parse(r)) } catch { /* ingen */ } }, [])
@@ -998,7 +1092,7 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
 
   return (
     <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100" data-testid="suggest-panel">
-      <ActionPlanView plan={plan} suggStore={suggStore} open={planOpen} setOpen={setPlanOpen} loading={planLoading} errors={planError} onLoad={loadOther} work={work} onWork={onWork} />
+      <ActionPlanView onRelevance={onRelevance} plan={plan} suggStore={suggStore} open={planOpen} setOpen={setPlanOpen} loading={planLoading} errors={planError} onLoad={loadOther} work={work} onWork={onWork} />
       <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-1 mt-6">Tekstforslag til den analyserede URL</p>
       <p className="text-xs text-gray-500 mb-3">Forslagene genereres kun, når du beder om det (Claude API), og gemmes pr. URL i denne browser, så de overlever faneskift og genindlæsning. Intet overskrives eller publiceres automatisk – anvendte forslag lægges i &quot;Rediger live&quot;-kladden, og den originale side er uændret. Maks. tre prioriterede forslag.</p>
       {!approved && <p className="text-xs bg-amber-50 border border-amber-100 rounded-lg px-3 py-2 text-amber-700 mb-3">«{form.targetKeyword}» er ikke godkendt som SEO-søgeord. Forslag markeres derfor som foreløbige.</p>}
@@ -1041,6 +1135,8 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
               <span className="text-xs font-bold uppercase tracking-wide text-gray-700">{it.element}</span>
               <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${it.evidence === 'dokumenteret' ? 'bg-emerald-100 text-emerald-700' : it.evidence === 'hypotese' ? 'bg-amber-100 text-amber-700' : 'bg-gray-100 text-gray-600'}`}>{it.evidence}</span>
               {!approved && <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-gray-100 text-gray-500">FORELØBIGT</span>}
+              {it.isAddition && <span data-testid="badge-addition" className="text-xs font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-700">TILFØJELSE (ikke eksisterende tekst)</span>}
+              {it.verify && it.verify.length > 0 && <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-700">SKAL VERIFICERES</span>}
               <span data-testid="suggestion-status" className={`text-xs font-bold ${it.state === 'anvendt' ? 'text-emerald-600' : it.state === 'afvist' ? 'text-red-500' : 'text-gray-400'}`}>{it.state === 'anvendt' ? '✓ ANVENDT' : it.state === 'afvist' ? 'AFVIST' : 'AFVENTER'}</span>
             </div>
             <div className="grid sm:grid-cols-2 gap-3 text-sm">
@@ -1051,6 +1147,12 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
             {it.observation && <p className="text-xs text-gray-600 mt-2"><b>Dokumenteret observation:</b> {it.observation}</p>}
             <p className="text-xs text-gray-600 mt-1"><b>Faglig vurdering:</b> {it.judgement || it.reason}</p>
             <p className="text-xs text-gray-400">Grundlag: {it.source}</p>
+            {it.verify && it.verify.length > 0 && (
+              <div data-testid="verify-box" className="mt-2 text-xs bg-red-50 border border-red-100 rounded-lg px-3 py-2 text-red-800">
+                <b>SKAL VERIFICERES før publicering:</b>
+                <ul className="list-disc ml-4 mt-1">{it.verify.map((v, i) => <li key={i}>{v}</li>)}</ul>
+              </div>
+            )}
             {it.state === 'ny' && (
               <details className="mt-2"><summary className="text-xs text-blue-600 cursor-pointer">Redigér forslag</summary>
                 <textarea data-testid="suggestion-edit" value={it.draft} onChange={e => save(items.map((x, i) => (i === idx ? { ...x, draft: e.target.value } : x)))} rows={3} className="w-full mt-1 px-3 py-2 rounded-lg border border-gray-200 text-xs" />
@@ -1059,6 +1161,7 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
             {it.state === 'ny' && (
               <div className="flex gap-3 mt-3 text-xs font-semibold">
                 <button onClick={() => apply(idx)} className="text-emerald-600 hover:underline">Anvend i kladde</button>
+                <button data-testid="suggestion-copy" onClick={() => { try { navigator.clipboard.writeText(it.draft) } catch { /* ignorer */ } }} className="text-gray-600 hover:underline">Kopiér tekst</button>
                 <button onClick={() => save(items.map((x, i) => (i === idx ? { ...x, state: 'afvist' as const } : x)))} className="text-red-500 hover:underline">Afvis</button>
               </div>
             )}
@@ -1222,7 +1325,11 @@ export default function SeoDashboard() {
   const [ahrefsUrls, setAhrefsUrls] = useState<AhrefsUrlRow[]>([])
   const [gscDataNote, setGscDataNote] = useState('')
   const [dashTab, setDashTab] = useState('overblik')
+  // Fire primære faner; de gamle sektioner samles under dem
+  const TAB_OF: Record<string, string> = { overblik: 'overblik', keywords: 'soegeord', konkurrent: 'soegeord', gsc: 'soegeord', anbefalinger: 'optimering', forslag: 'optimering', editor: 'optimering', foerefter: 'opfoelgning' }
+  const inTab = (old: string) => TAB_OF[old] === dashTab
   const [kwStatus, setKwStatus] = useState<Record<string, 'kandidat' | 'godkendt' | 'fravalgt'>>({})
+  const [kwNote, setKwNote] = useState<Record<string, string>>({})
   const [b2bOverride, setB2bOverride] = useState<Record<string, 'match' | 'delvist' | 'ikke'>>({})
   const [serpMap, setSerpMap] = useState<Record<string, SerpData>>({})
   const [sortimentOk, setSortimentOk] = useState<Record<string, boolean>>({})
@@ -1315,6 +1422,8 @@ export default function SeoDashboard() {
     }
     setResult(analyzeSeo(input))
   }, [form, gscData, kwOverview, kwStatus, serpMap, b2bOverride, sortimentOk, serpIssue, gscPages, gscPagesMeta, ahrefsUrls, gscValidationError])
+
+  const dataQuality = useMemo(() => buildDataQuality({ gscPages, meta: gscPagesMeta, ahrefsUrls, validationError: gscValidationError || undefined }), [gscPages, gscPagesMeta, ahrefsUrls, gscValidationError])
 
   // Analyse af en version af siden (nuværende eller ny) med præcis samme indstillinger som resten af dashboardet
   const analyzeVersion = useCallback((c: { title: string; meta: string; h1: string; body: string }): SeoResult => analyzeSeo({
@@ -1427,6 +1536,7 @@ export default function SeoDashboard() {
   const handleGscUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
+    if (file.size > 25 * 1024 * 1024) { setGscFileName(file.name); setGscPages([]); setGscPagesMeta(undefined); setGscValidationError('Filen er for stor (maks. 25 MB). Eksportér et mindre udsnit fra GSC.'); return }
     setGscFileName(file.name)
     setGscValidationError(''); setGscPages([]); setGscPagesMeta(undefined)
 
@@ -1525,6 +1635,7 @@ export default function SeoDashboard() {
   const handleAhrefsUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]; if (!file) return
     setAhrefsFileName(file.name)
+    if (file.size > 25 * 1024 * 1024) { setAhrefsError('Filen er for stor (maks. 25 MB).'); return }
     setAhrefsError('')
     const reader = new FileReader()
     reader.onload = async (evt) => {
@@ -1940,13 +2051,19 @@ export default function SeoDashboard() {
                   <label className="text-xs font-semibold text-gray-500 block mb-2">Sidetype <span className="text-gray-300">(bruges til SERP-sammenligning)</span></label>
                   <select value={form.pageType} onChange={e => setForm(prev => ({ ...prev, pageType: e.target.value as PageTypeInput }))}
                     className="w-full px-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-700 focus:outline-none focus:border-blue-300">
-                    <option value="">Ikke angivet</option>
-                    <option value="kategori">Kategori / produktliste</option>
+                    <option value="">Øvrig / ukendt</option>
                     <option value="produkt">Produktside</option>
-                    <option value="artikel">Artikel / guide</option>
-                    <option value="branche">Branche-/landingpage</option>
-                    <option value="service">Service</option>
+                    <option value="kategori">Kategoriside</option>
+                    <option value="artikel">Vidensartikel</option>
+                    <option value="branche">Segment-/landingsside</option>
+                    <option value="service">Serviceside</option>
                   </select>
+                  {(() => { const g = scraped.bodyContent ? suggestPageType(form.url, scraped.pageTitle, scraped.bodyContent) : null; return (
+                    <div className="text-xs text-gray-500 mt-1" data-testid="pagetype-hint">
+                      <div><b>Vurderingsfokus:</b> {PAGE_TYPE_FOCUS[form.pageType]}</div>
+                      {g && g.type !== form.pageType && <div className="mt-1">Forslag (gæt): {PAGE_TYPE_LABEL[g.type]} – {g.basis}. <button type="button" data-testid="pagetype-accept" onClick={() => setForm(prev => ({ ...prev, pageType: g.type }))} className="text-blue-600 hover:underline">Godkend forslag</button></div>}
+                    </div>
+                  ) })()}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
@@ -2124,13 +2241,9 @@ export default function SeoDashboard() {
                 <div className="flex flex-wrap gap-1 bg-white rounded-2xl p-1.5 shadow-sm border border-gray-100 sticky top-16 z-10">
                   {([
                     ['overblik', 'Overblik'],
-                    ['editor', 'Rediger live'],
-                    ['foerefter', 'Før/efter'],
-                    ['anbefalinger', 'Anbefalinger'],
-                    ['keywords', 'Keywords'],
-                    ...(competitorAnalysis.length > 0 ? [['konkurrent', 'Konkurrenter']] : []),
-                    ...(gscData.length > 0 ? [['gsc', 'GSC-detaljer']] : []),
-                    ['forslag', 'Forslag'],
+                    ['soegeord', 'Søgeordsanalyse'],
+                    ['optimering', 'Optimering'],
+                    ['opfoelgning', 'Opfølgning'],
                   ] as [string, string][]).map(([id, label]) => (
                     <button key={id} onClick={() => setDashTab(id)}
                       className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition ${dashTab === id ? 'bg-blue-600 text-white' : 'text-gray-500 hover:bg-gray-100'}`}>
@@ -2138,7 +2251,7 @@ export default function SeoDashboard() {
                     </button>
                   ))}
                 </div>
-                {dashTab === 'overblik' && (<>
+                {inTab('overblik') && (<>
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 border-l-4 border-l-blue-500">
                   <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-2">Samlet vurdering</p>
                   <ul className="space-y-1">
@@ -2146,72 +2259,11 @@ export default function SeoDashboard() {
                   </ul>
                   <p className="text-xs text-gray-400 mt-3">En anbefaling skal være fagligt begrundet. Scoren er et hjælpemiddel – ikke et mål i sig selv.</p>
                 </div>
-                {/* Score Ring */}
-                <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up">
-                  <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-4">On-page-kontrol (automatisk)</p>
-                  <div className="flex items-start gap-6">
-                    <ScoreRing pct={pct} />
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-start justify-between mb-3">
-                        <div>
-                          <div className="text-3xl font-extrabold text-gray-900 tabular-nums">{pct}<span className="text-lg text-gray-400 font-semibold">%</span></div>
-                          <div className={`text-sm font-semibold mt-0.5 ${pct >= 70 ? 'text-emerald-600' : pct >= 45 ? 'text-amber-600' : 'text-red-500'}`}>
-                            {pct >= 70 ? 'God' : pct >= 45 ? 'Middel – kan forbedres' : 'Kritisk – kræver handling'}
-                          </div>
-                        </div>
-                        <div className="text-right text-sm text-gray-400">
-                          {competitorAnalysis.length > 0 ? (
-                            <>Konkurrenter: gns. <span className="font-semibold text-gray-700">{Math.round(competitorAnalysis.reduce((a, c) => a + c.result.percentage, 0) / competitorAnalysis.length)}%</span><br />
-                            <span className="text-xs">{competitorAnalysis.length} analyserede side(r), samme on-page-score</span></>
-                          ) : (
-                            <span className="text-xs">Score er et hjælpemiddel – ingen fast måltærskel.<br />Tilføj konkurrent-URL'er for at sammenligne.</span>
-                          )}
-                        </div>
-                      </div>
-                      <ProgressBar pct={pct} />
-                      <div className="flex gap-4 mt-3">
-                        <span className="text-xs text-gray-500">
-                          <span className="font-semibold text-emerald-600">{result.keywordsFound}</span> keywords god
-                        </span>
-                        <span className="text-xs text-gray-500">
-                          <span className="font-semibold text-amber-600">{result.keywordsOptimise}</span> optimer
-                        </span>
-                        <span className="text-xs text-gray-500">
-                          <span className="font-semibold text-red-500">{result.keywordsMissing}</span> mangler
-                        </span>
-                        <span className="text-xs text-gray-500">
-                          <span className="font-semibold text-gray-700">{result.wordCount}</span> ord
-                        </span>
-                      </div>
-                      <div className="mt-4 pt-4 border-t border-gray-100">
-                        <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-1">SEO-potentiale <span className="normal-case font-normal text-gray-400">(højere = mere at hente)</span></p>
-                        {result.performance.status === 'valideringsfejl' ? (
-                          <p className="text-sm font-semibold text-red-600">{result.potentialNotes[0]}</p>
-                        ) : result.potentialScore === null && result.gscStats.impressions > 0 ? (
-                          <div>
-                            <p className="text-sm font-semibold text-amber-700">Utilstrækkelige data</p>
-                            <p className="text-xs text-gray-500 mt-0.5">{result.potentialNotes[0]}</p>
-                          </div>
-                        ) : result.potentialScore === null ? (
-                          <p className="text-xs text-gray-500">Upload en GSC-fil for at se potentialet. On-page-scoren ovenfor måler kun sidens kvalitet – ikke hvor meget trafik der er at hente.</p>
-                        ) : (
-                          <div>
-                            <div className="text-2xl font-extrabold text-purple-600 tabular-nums">{result.potentialScore}<span className="text-base text-gray-400 font-semibold">%</span>{result.potentialConfidence === 'lav' && <span className="ml-2 text-xs font-semibold text-amber-600 align-middle">usikkert</span>}</div>
-                            <ul className="mt-1 space-y-0.5">
-                              {result.potentialNotes.map((n, i) => (<li key={i} className="text-xs text-gray-500">• {n}</li>))}
-                            </ul>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  {form.url && (
-                    <p className="mt-3 text-xs text-gray-400 font-mono truncate">URL: {form.url}</p>
-                  )}
-                </div>
+                <OverviewCard result={result} form={form} dq={dataQuality} goTo={setDashTab} />
 
                 </>)}
-                {dashTab === 'konkurrent' && (<>
+                {inTab('konkurrent') && competitorAnalysis.length > 0 && (<>
+                <details className="bg-white rounded-2xl border border-gray-100 shadow-sm px-6 py-3"><summary className="cursor-pointer text-xs font-bold tracking-widest uppercase text-gray-400">Konkurrenter (foldet sammen)</summary><div className="mt-3 space-y-4">
                 {/* Competitor comparison */}
                 {competitorAnalysis.length > 0 && (
                   <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-1">
@@ -2339,20 +2391,9 @@ export default function SeoDashboard() {
                   </div>
                 )}
 
+                </div></details>
                 </>)}
-                {dashTab === 'forslag' && (<>
-                <SuggestPanel form={form} setForm={setForm} result={result} kwStatus={kwStatus} serpMap={serpMap} scraped={scraped} stored={suggStore[suggKey(form.url)]} onStore={storeSugg} onPatch={patchSugg} onClear={clearSugg} suggStore={suggStore} gscPages={gscPages} gscPagesMeta={gscPagesMeta} ahrefsUrls={ahrefsUrls} gscValidationError={gscValidationError} analyzeUrl={analyzeOther} />
-                </>)}
-                {dashTab === 'editor' && (<>
-                {/* Live Editor */}
-                <p className="text-xs text-gray-500 bg-amber-50 border border-amber-100 rounded-xl px-4 py-2">Scoren viser kun automatiske on-page-kontroller. En stigende score er ikke bevis for bedre placeringer i Google. Dine ændringer her overskriver ikke den originale side.</p>
-                <LiveEditor scraped={scraped} form={form} updateForm={updateForm} setForm={setForm} result={result} originalResult={originalResult} />
-
-                </>)}
-                {dashTab === 'foerefter' && (
-                  <CompareTab onSerp={kw => runSerp(kw, false)} serpBusy={serpLoading === normKw(form.targetKeyword.trim())} serpErr={serpError[normKw(form.targetKeyword.trim())] || ''} target={form.targetKeyword.trim()} semantic={form.semanticKeywords.split(',').map(x => x.trim()).filter(Boolean)} pageUrl={form.url} scraped={scraped} cmp={cmp} setCmp={setCmp} analyze={analyzeVersion} onUseDraft={c => { setForm(prev => ({ ...prev, pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body })); setDashTab('editor') }} />
-                )}
-                {dashTab === 'anbefalinger' && (<>
+                {inTab('anbefalinger') && (<>
                 {/* Recommendations */}
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-1">
                   <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-4">SEO Recommendations</p>
@@ -2385,7 +2426,21 @@ export default function SeoDashboard() {
                 </div>
 
                 </>)}
-                {dashTab === 'keywords' && (<>
+                {inTab('forslag') && (<>
+                <SuggestPanel form={form} setForm={setForm} result={result} kwStatus={kwStatus} serpMap={serpMap} scraped={scraped} stored={suggStore[suggKey(form.url)]} onStore={storeSugg} onPatch={patchSugg} onClear={clearSugg} suggStore={suggStore} gscPages={gscPages} gscPagesMeta={gscPagesMeta} ahrefsUrls={ahrefsUrls} gscValidationError={gscValidationError} analyzeUrl={analyzeOther} />
+                </>)}
+                {inTab('editor') && (<>
+                {/* Live Editor */}
+                <p className="text-xs text-gray-500 bg-amber-50 border border-amber-100 rounded-xl px-4 py-2">Scoren viser kun automatiske on-page-kontroller. En stigende score er ikke bevis for bedre placeringer i Google. Dine ændringer her overskriver ikke den originale side.</p>
+                <LiveEditor scraped={scraped} form={form} updateForm={updateForm} setForm={setForm} result={result} originalResult={originalResult} />
+
+                </>)}
+                {inTab('foerefter') && (<>
+                <p className="text-xs font-bold tracking-widest uppercase text-gray-400 -mb-2">A. Redaktionel sammenligning (ikke dokumentation for SEO-effekt)</p>
+                  <CompareTab onSerp={kw => runSerp(kw, false)} serpBusy={serpLoading === normKw(form.targetKeyword.trim())} serpErr={serpError[normKw(form.targetKeyword.trim())] || ''} target={form.targetKeyword.trim()} semantic={form.semanticKeywords.split(',').map(x => x.trim()).filter(Boolean)} pageUrl={form.url} scraped={scraped} cmp={cmp} setCmp={setCmp} analyze={analyzeVersion} onUseDraft={c => { setForm(prev => ({ ...prev, pageTitle: c.title, metaDescription: c.meta, h1: c.h1, bodyContent: c.body })); setDashTab('optimering') }} />
+                <FollowUp url={form.url} original={{ title: scraped.pageTitle, meta: scraped.metaDescription, h1: scraped.h1, body: scraped.bodyContent }} approved={{ title: cmp.title, meta: cmp.meta, h1: cmp.h1, body: cmp.body }} changed={cmp.title !== scraped.pageTitle || cmp.meta !== scraped.metaDescription || cmp.h1 !== scraped.h1 || cmp.body !== scraped.bodyContent} primaryKeyword={form.targetKeyword.trim()} secondaryKeywords={form.semanticKeywords.split(',').map(x => x.trim()).filter(Boolean)} pageType={form.pageType} analysisMode={form.analysisMode} gscPages={gscPages} gscMeta={gscPagesMeta} gscError={gscValidationError} />
+                </>)}
+                {inTab('keywords') && (<>
                 <div className={`rounded-2xl p-6 shadow-sm border ${result.focus.conclusion === 'godkendt' ? 'bg-emerald-50 border-emerald-200' : result.focus.conclusion === 'afventer' ? 'bg-gray-50 border-gray-200' : 'bg-blue-50 border-blue-200'}`}>
                   <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-1">Søgeordsfokus</p>
                   <h3 className="text-base font-bold text-gray-800">{result.focus.headline}</h3>
@@ -2458,6 +2513,7 @@ export default function SeoDashboard() {
                                 {c.status !== 'afventer' && <button onClick={() => setKwStatus(prev => { const n = { ...prev }; delete n[key]; return n })} className="text-gray-400 hover:underline">Nulstil</button>}
                                 {key !== normKw(form.targetKeyword) && <button onClick={() => setForm(prev => ({ ...prev, targetKeyword: c.keyword }))} className="text-gray-500 hover:underline">Analysér som søgeord</button>}
                               </div>
+                              <input data-testid="kw-note" value={kwNote[key] ?? ''} onChange={e => setKwNote(prev => ({ ...prev, [key]: e.target.value.slice(0, 200) }))} placeholder="Kort begrundelse for din beslutning" className="mt-1 w-full border border-gray-200 rounded px-2 py-1 text-xs" />
                             </td>
                             <td className="py-2 px-3 text-xs text-gray-500 max-w-[260px]">{c.rationale}</td>
                           </tr>
@@ -2475,8 +2531,14 @@ export default function SeoDashboard() {
                   <p className="text-xs text-gray-400 mb-3">Viser kun denne analyses søgeord. Målinger gemmes i 24 timer i denne browser for at spare Ahrefs-enheder. <button onClick={() => { if (confirm('Slet alle gemte SERP-målinger i denne browser?')) { setSerpMap({}); try { localStorage.removeItem('serpCache') } catch { /* ignorer */ } } }} className="text-blue-600 hover:underline">Ryd gemte SERP-målinger</button></p>
                   {Object.entries(result.serpAnalyses).map(([k, a]) => (
                     <details key={k} className="mb-3 border-b border-gray-100 pb-3">
-                      <summary className="cursor-pointer text-sm font-semibold text-gray-800">«{a.keyword}» – {a.organicCount} organiske resultater · {a.uncertain ? 'usikker vurdering' : 'vurdering'}: {a.verdict}</summary>
-                      <p className="text-xs text-gray-400 mt-1">Kilde: Ahrefs · hentet {new Date(a.fetchedAt).toLocaleString('da-DK')} · SERP-dato {a.dataDate ? a.dataDate.slice(0, 10) : 'ukendt'}</p>
+                      <summary className="cursor-pointer text-sm font-semibold text-gray-800">«{a.keyword}» – {a.organicCount} organiske resultater · {a.uncertain ? 'usikker klassifikation' : 'klassifikation'}: {SERP_VERDICT_LABEL[a.verdict]}</summary>
+                      <p className="text-xs text-gray-400 mt-1">Kilde: Ahrefs · marked: Danmark (DK) · {a.organicCount} organiske resultater · hentet {new Date(a.fetchedAt).toLocaleString('da-DK')} · SERP-dato {a.dataDate ? a.dataDate.slice(0, 10) : 'ukendt'}{a.organicCount < 10 ? ' · begrænsning: færre end 10 organiske resultater i data' : ''}{a.uncertain ? ' · begrænsning: usikker klassifikation (få resultater eller sidetype gættet)' : ''}. SERP-features er ikke tilgængelige i data.</p>
+                      <div className="text-xs mt-2 grid md:grid-cols-2 gap-x-4 gap-y-1" data-testid="serp-layers">
+                        <div><b className="text-gray-500">1 · Observeret SERP:</b> {Object.entries(a.shares).filter(([, v]) => (v ?? 0) > 0).sort((x, y) => (y[1] ?? 0) - (x[1] ?? 0)).map(([kk, v]) => `${Math.round((v ?? 0) * a.organicCount)} × ${KIND_LABEL[kk as keyof typeof KIND_LABEL].toLowerCase()}`).join(', ') || 'ingen resultater'}</div>
+                        <div><b className="text-gray-500">2 · Automatisk klassifikation:</b> {a.probableIntent} – {SERP_VERDICT_LABEL[a.verdict]}</div>
+                        <div><b className="text-gray-500">3 · Faglig vurdering:</b> {a.softIntent ? 'informativ eller blandet intention – ingen automatisk konklusion om fravalg' : 'kommerciel/transaktionel intention er sandsynlig – vurdér sortiment og B2B-relevans'}</div>
+                        <div><b className="text-gray-500">4 · Manuel beslutning:</b> {kwStatus[k] ? `${kwStatus[k]}${kwNote[k] ? ' – «' + kwNote[k] + '»' : ' (ingen begrundelse noteret)'}` : 'ingen beslutning truffet'}</div>
+                      </div>
                       <p className="text-xs text-gray-500 mt-1">Dominerende sidetype: {KIND_LABEL[a.dominant]} · {a.probableIntent}{a.compatibleShare !== null ? ` · ${Math.round(a.compatibleShare * 100)} % samme type som din side` : ''}</p>
                       <ul className="text-xs text-gray-600 mt-2 list-disc ml-4 space-y-0.5">{a.reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
                       {a.results.length > 0 && (
@@ -2502,7 +2564,7 @@ export default function SeoDashboard() {
                 </div>
                 )}
                 </>)}
-                {dashTab === 'keywords' && (<>
+                {inTab('keywords') && (<>
                 {/* Keyword pills + table */}
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-2">
                   <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-4">Brug disse keywords mere</p>
@@ -2551,7 +2613,7 @@ export default function SeoDashboard() {
 
 
                 </>)}
-                {dashTab === 'keywords' && (<>
+                {inTab('keywords') && (<>
                 {/* Ahrefs keyword-oversigt (volumen, KD, intent) */}
                 {kwOverview.length > 0 && (
                   <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-3">
@@ -2587,10 +2649,11 @@ export default function SeoDashboard() {
                 )}
 
                 </>)}
-                {dashTab === 'gsc' && result.analysisMode === 'ny' && (
+                {inTab('gsc') && gscData.length > 0 && result.analysisMode === 'ny' && (
                   <div className="text-xs bg-amber-50 border border-amber-100 rounded-xl px-4 py-2 text-amber-700">Ny side: GSC-data bruges kun som søgeordsinspiration på domæneniveau – ikke som dokumentation for sidens performance.</div>
                 )}
-                {dashTab === 'gsc' && (<>
+                {inTab('gsc') && gscData.length > 0 && (<>
+                <details className="bg-white rounded-2xl border border-gray-100 shadow-sm px-6 py-3"><summary className="cursor-pointer text-xs font-bold tracking-widest uppercase text-gray-400">GSC-detaljer (foldet sammen)</summary><div className="mt-3 space-y-4">
                 {/* GSC Data comparison */}
                 {gscData.length > 0 && (
                   <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-3">
@@ -2633,8 +2696,10 @@ export default function SeoDashboard() {
                   </div>
                 )}
 
+                </div></details>
                 </>)}
-                {dashTab === 'gsc' && (<>
+                {inTab('gsc') && gscData.length > 0 && (<>
+                <details className="bg-white rounded-2xl border border-gray-100 shadow-sm px-6 py-3"><summary className="cursor-pointer text-xs font-bold tracking-widest uppercase text-gray-400">GSC-detaljer (foldet sammen)</summary><div className="mt-3 space-y-4">
                 {/* GSC Keyword Gap Analysis - Low-Hanging Fruit */}
                 {gscData.length > 0 && (
                   <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-3">
@@ -2761,17 +2826,18 @@ export default function SeoDashboard() {
                   </div>
                 )}
 
+                </div></details>
                 </>)}
-                {dashTab === 'overblik' && (<>
+                {inTab('overblik') && (<>
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100">
-                  <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-1">Sådan er scoren beregnet</p>
+                  <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-1">Sådan er kontrollerne beregnet</p>
                   <p className="text-xs text-gray-500">{result.scoreFormula}</p>
                   <p className="text-xs text-gray-500 mb-4">{result.relevanceFormula}</p>
                   <div className="overflow-x-auto -mx-2">
                     <table className="w-full text-sm min-w-[480px]">
                       <thead>
                         <tr className="border-b border-gray-100">
-                          {['Element', 'Point', 'Forklaring'].map(h => (
+                          {['Kontrol', 'Bestået', 'Forklaring'].map(h => (
                             <th key={h} className="text-left text-xs font-bold tracking-widest uppercase text-gray-400 pb-2 px-3">{h}</th>
                           ))}
                         </tr>
@@ -2779,7 +2845,7 @@ export default function SeoDashboard() {
                       <tbody>
                         {result.scoreBreakdown.map((r, i) => (
                           <tr key={i} className={`border-b border-gray-50 ${r.excluded ? 'opacity-40' : ''}`}>
-                            <td className="py-2 px-3 text-gray-800"><span className="text-[10px] uppercase tracking-wide text-gray-400 mr-2">{r.group === 'on-page' ? 'On-page' : 'Relevans'}</span>{r.label}</td>
+                            <td className="py-2 px-3 text-gray-800"><span className="text-[10px] uppercase tracking-wide text-gray-400 mr-2">{r.group === 'on-page' ? 'Formel' : 'Søgeord'}</span>{r.label}</td>
                             <td className={`py-2 px-3 tabular-nums font-semibold ${r.excluded ? 'text-gray-400' : r.earned < r.max && !r.bonus ? 'text-red-500' : 'text-emerald-600'}`}>
                               {r.excluded ? '–' : `${r.earned}${r.max > 0 ? ` / ${r.max}` : ''}`}
                             </td>
@@ -2789,10 +2855,16 @@ export default function SeoDashboard() {
                       </tbody>
                     </table>
                   </div>
-                  <p className="text-xs text-gray-400 mt-3">Røde point er det, der trækker scoren ned. Ukendte forhold (fx structured data) tæller hverken for eller imod. Et element kan få BEHOLD, selvom det ikke giver fulde point.</p>
+                  <p className="text-xs text-gray-400 mt-3">Kontroller, der ikke kan vurderes, er udeladt uden strafpoint. Ikke-verificerede forhold (fx structured data) er ikke fejl.</p>
                   <div className="mt-3 text-xs text-gray-600" data-testid="score-scope">
-                    <p><b>Indgår i on-page-scoren (maks. 100):</b> {result.scoreScope.included.join(' · ')}</p>
+                    <p><b>Indgår i de formelle kontroller:</b> {result.scoreScope.included.join(' · ')}</p>
                     <p className="mt-1"><b>Indgår ikke:</b> {result.scoreScope.excluded.map(e => `${e.label} (${e.reason})`).join(' · ')}</p>
+                  </div>
+                  <div className="mt-4" data-testid="diagnostics">
+                    <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-1">Diagnostiske observationer (ingen point)</p>
+                    <table className="w-full text-xs"><tbody>{result.diagnostics.map((d, i) => (
+                      <tr key={i} className="border-t border-gray-50 align-top"><td className="py-1 pr-3 font-medium text-gray-700 whitespace-nowrap">{d.label}</td><td className="pr-3 tabular-nums">{d.value}</td><td className="text-gray-400">{d.note}</td></tr>
+                    ))}</tbody></table>
                   </div>
                 </div>
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100">
@@ -2803,10 +2875,10 @@ export default function SeoDashboard() {
                       <li key={i} className="text-xs flex gap-2"><span className={c.done ? 'text-emerald-600' : 'text-gray-300'}>{c.done ? '✓' : '○'}</span><span className="text-gray-700">{c.label}</span><span className="text-gray-400">– {c.note}</span></li>
                     ))}
                   </ul>
-                  <p className="text-xs text-gray-400 mt-3">{result.relevanceScore === null ? 'SEO-relevans er ikke beregnet, fordi intet søgeord er godkendt.' : `SEO-relevans (godkendte søgeord): ${result.relevanceScore} %.`} Ukendt er ikke en fejl og giver ikke fuld score.</p>
+                  <p className="text-xs text-gray-400 mt-3">{result.relevanceScore === null ? 'Søgeordsdækning er ikke beregnet, fordi intet søgeord er godkendt.' : `Søgeordsdækning (godkendte søgeord): ${result.relevanceScore} %.`} Ukendt er ikke en fejl og giver ikke fuld score.</p>
                 </div>
                 </>)}
-                {dashTab === 'overblik' && (<>
+                {inTab('overblik') && (<>
                 {/* Content gaps */}
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-3">
                   <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-4">Content Gap Analyse</p>
@@ -2824,7 +2896,7 @@ export default function SeoDashboard() {
                 </div>
 
                 </>)}
-                {dashTab === 'overblik' && (<>
+                {inTab('overblik') && (<>
                 {/* Quick wins */}
                 <div className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100 animate-fade-up-4">
                   <p className="text-xs font-bold tracking-widest uppercase text-gray-400 mb-4">Quick Wins – Prioriteret Rækkefølge</p>
@@ -2845,7 +2917,7 @@ export default function SeoDashboard() {
                 </div>
 
                 </>)}
-                {dashTab === 'keywords' && (<>
+                {inTab('keywords') && (<>
                 {/* Keyword Sections */}
                 {(() => {
                   const optimizeKeywords = result.keywords.filter(k => k.status === 'Optimer')

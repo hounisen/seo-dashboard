@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { readJsonLimited } from '@/lib/inputGuard'
 
 // Ahrefs API v3 – SERP Overview. Kaldes kun manuelt (knappen "Analysér SERP").
 // Cache pr. serverinstans i 24 timer for at undgå unødvendige API-enheder.
@@ -6,8 +7,11 @@ const CACHE = new Map<string, { at: number; data: unknown }>()
 const TTL_MS = 24 * 60 * 60 * 1000
 
 export async function POST(req: NextRequest) {
-  const { keyword, country = 'DK', refresh = false } = await req.json()
-  if (!keyword || typeof keyword !== 'string') return NextResponse.json({ error: 'Søgeord mangler' }, { status: 400 })
+  let body: any
+  try { body = await readJsonLimited(req, 10 * 1024) } catch { return NextResponse.json({ error: 'Ugyldig forespørgsel.' }, { status: 400 }) }
+  const { keyword, refresh = false } = body || {}
+  const country = typeof body?.country === 'string' && /^[A-Za-z]{2}$/.test(body.country) ? body.country : 'DK'
+  if (!keyword || typeof keyword !== 'string' || keyword.length > 200) return NextResponse.json({ error: 'Søgeord mangler' }, { status: 400 })
   const apiKey = process.env.AHREFS_API_KEY
   if (!apiKey) return NextResponse.json({ error: 'AHREFS_API_KEY er ikke sat i Vercel (Settings → Environment Variables).' }, { status: 500 })
 

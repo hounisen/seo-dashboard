@@ -6,7 +6,8 @@ import { buildPerformance, normUrl, lastMeaningful, sameFamily, urlKind, GscPage
 import { Brief, classifyTrend } from './suggestBrief'
 
 export type PlanAction = 'BEHOLD' | 'OPTIMÉR' | 'UNDERSØG' | 'INGEN HANDLING'
-export type PlanPriority = 'høj' | 'middel' | 'lav'
+export type PlanPriority = 'høj' | 'mellem' | 'lav'
+export type Relevance = 'høj' | 'mellem' | 'lav'
 type Slot = { clicks: number; impressions: number; ctr: number | null; position: number | null }
 export interface PlanKeyword { keyword: string; cur: Slot | null; prev: Slot | null; sharedWith: number; ahrefsShift: string | null }
 export interface PlanEntry {
@@ -29,6 +30,8 @@ export interface PlanEntry {
   topKeyword: string
   todo: string
   significance: 'Stor' | 'Mellem' | 'Lille' | 'Ukendt'
+  relevance: Relevance | null // manuelt angivet strategisk/forretningsmæssig relevans
+  effort: string // forventet arbejdsindsats (kvalitativ)
 }
 export interface ActionPlan {
   available: boolean
@@ -69,6 +72,7 @@ export function buildActionPlan(args: {
   overlap?: OverlapResult
   brief?: Brief
   activeContentLoaded: boolean
+  relevance?: Record<string, Relevance>      // nøgle = normUrl; manuel angivelse hvor data mangler
   examined?: Record<string, ExaminedInfo>   // nøgle = normUrl
 }): ActionPlan {
   const { pageUrl, gscPages, periodInfo, validationError, ahrefsUrls, brief } = args
@@ -79,12 +83,16 @@ export function buildActionPlan(args: {
     const e: PlanEntry = {
       url: pageUrl, key: normUrl(pageUrl) || '(ingen-url)', isActive: true, topic: pageUrl ? humanTopic(pageUrl) : 'Den analyserede side', kind: pageUrl ? urlKind(pageUrl) : 'ukendt', keywords: [],
       totals: { cur: null, prev: null }, avgPosition: { cur: null, prev: null },
-      action: probs.length ? 'OPTIMÉR' : 'UNDERSØG', priority: probs.length ? 'høj' : 'middel',
+      action: probs.length ? 'OPTIMÉR' : 'UNDERSØG', priority: probs.length ? 'høj' : 'mellem',
       reason: probs.length ? `Dokumenteret problem: ${probs[0]}` : 'Ingen GSC-historik at vurdere efter – bed om tekstforslag på baggrund af on-page-analyse, SERP og B2B-vurdering.',
       documentation: 'foreløbig', documentationNote: 'Ingen GSC-data: vurderingen bygger på sidens indhold, SERP og B2B-vurdering. Der kræves ingen historik.',
       contentExamined: args.activeContentLoaded, variantOfActive: false, sources: [], topKeyword: '',
-      todo: probs.length ? 'Generér tekstforslag og gennemgå dem nedenfor.' : 'Bed om tekstforslag nedenfor for at få en dokumenteret vurdering.', significance: 'Ukendt',
+      todo: probs.length ? 'Generér tekstforslag og gennemgå dem nedenfor.' : 'Bed om tekstforslag nedenfor for at få en dokumenteret vurdering.', relevance: args.relevance?.[normUrl(pageUrl) || '(ingen-url)'] ?? null, effort: probs.length ? 'lille til mellem' : 'mellem (kræver manuel gennemgang)', significance: 'Ukendt',
     }
+    // Gemte tekstforslag for siden har forrang: Claude/brugeren har allerede vurderet indholdet
+    const exAct = (args.examined ?? {})[e.key]
+    if (exAct && exAct.hasItems) { e.action = 'OPTIMÉR'; e.priority = 'høj'; e.reason = `Der er gemt ${exAct.itemCount} tekstforslag til denne URL – se konkrete forslag nedenfor.`; e.todo = 'Gennemgå forslagene nedenfor.' }
+    else if (exAct && exAct.behold) { e.action = 'BEHOLD'; e.priority = 'lav'; e.reason = exAct.reason || 'Indholdet er undersøgt; der er ingen dokumenteret grund til ændring.'; e.todo = 'Ingen ændring nødvendig.'; e.effort = 'ingen' }
     return { available: true, summary: [`Ingen GSC-historik er indlæst – handlingsplanen omfatter kun den analyserede side.`, `${e.action}: ${e.reason}`, 'Forslagene bygger på on-page, SERP og B2B-vurdering og er foreløbige, til der er performancedata.'], hidden: [], entries: [e], notes: [], periods: { current: null, previous: null } }
   }
   if (validationError || !periodInfo || periodInfo.status === 'uklar') return { ...empty, notes: [`Datavalideringsfejl i GSC-perioderne: ${validationError || periodInfo?.error || 'perioderne kan ikke identificeres entydigt.'} Handlingsplanen er stoppet.`] }
@@ -153,22 +161,22 @@ export function buildActionPlan(args: {
       else if (ex && ex.behold) { action = 'BEHOLD'; priority = 'lav'; reason = ex.reason || 'Claude vurderede, at eksisterende indhold bør bevares.' }
       else if (g?.recommendBehold) { action = 'BEHOLD'; priority = 'lav'; reason = `Stigende klik uden tilbagegang på de største søgeord og uden dokumenterede problemer. ${trend === 'fremgang' || (totals.cur && totals.prev && totals.cur.clicks > totals.prev.clicks) ? `Klik ${fmt(totals.prev?.clicks ?? 0)} → ${fmt(totals.cur?.clicks ?? 0)}.` : ''}`.trim() }
       else if (brief && brief.documentedProblems.length > 0) { action = 'OPTIMÉR'; priority = 'høj'; reason = `Dokumenteret problem: ${brief.documentedProblems[0]}` }
-      else { action = 'UNDERSØG'; priority = 'middel'; reason = 'Ingen entydigt dokumenteret problem eller bevaringsgrund – bed om tekstforslag for at få en begrundet vurdering.' }
+      else { action = 'UNDERSØG'; priority = 'mellem'; reason = 'Ingen entydigt dokumenteret problem eller bevaringsgrund – bed om tekstforslag for at få en begrundet vurdering.' }
     } else if (ex) {
       // Indhold indlæst og analyseret: vurdering bygger på sidens egen tekst
-      if (ex.hasItems) { action = 'OPTIMÉR'; priority = curImp >= 1000 ? 'høj' : 'middel'; reason = `Indholdet er indlæst og analyseret: ${ex.itemCount} konkrete forslag.` }
+      if (ex.hasItems) { action = 'OPTIMÉR'; priority = curImp >= 1000 ? 'høj' : 'mellem'; reason = `Indholdet er indlæst og analyseret: ${ex.itemCount} konkrete forslag.` }
       else if (ex.behold) { action = 'BEHOLD'; priority = 'lav'; reason = ex.reason || 'Indholdet er indlæst; Claude fandt ingen dokumenteret grund til ændring.' }
-      else { action = 'UNDERSØG'; priority = 'middel'; reason = 'Indholdet er indlæst, men analysen gav hverken forslag eller en bevaringsvurdering.' }
+      else { action = 'UNDERSØG'; priority = 'mellem'; reason = 'Indholdet er indlæst, men analysen gav hverken forslag eller en bevaringsvurdering.' }
     } else if (curImp < MIN_TOTAL && prevImp < MIN_TOTAL) {
       action = 'INGEN HANDLING'; priority = 'lav'; reason = `For få data (${fmt(curImp)} eksponeringer i aktuel periode, ${fmt(prevImp)} i sammenligningen) til en vurdering.`
     } else if (trend === 'tilbagegang' || trend === 'forsvundet') {
-      action = 'UNDERSØG'; priority = curImp >= 1000 || prevImp >= 1000 ? 'høj' : 'middel'
+      action = 'UNDERSØG'; priority = curImp >= 1000 || prevImp >= 1000 ? 'høj' : 'mellem'
       reason = `Klik ${fmt(totals.prev?.clicks ?? 0)} → ${fmt(totals.cur?.clicks ?? 0)}. Årsagen er ukendt (sæson, SERP-ændring, konkurrenter eller overlap) – undersøg før ændring.`
     } else if (keywords.length > 0 && variantOfActive) {
       action = 'INGEN HANDLING'; priority = 'lav'; reason = 'Produktvariant af den analyserede side: overlappet er legitimt og er ikke i sig selv kannibalisering.'
     } else if (keywords.length > 0) {
       const lead = keywords[0]
-      action = 'UNDERSØG'; priority = curImp >= 1000 ? 'høj' : 'middel'
+      action = 'UNDERSØG'; priority = curImp >= 1000 ? 'høj' : 'mellem'
       reason = `Rangerer på samme søgeord som andre Hounisen-URL'er (fx «${lead.keyword}», ${fmt(lead.cur?.impressions ?? 0)} eksp.). Undersøg, om siderne opfylder forskellige intentioner eller produktbehov. Ingen konklusion om kannibalisering.`
     } else {
       action = 'BEHOLD'; priority = 'lav'; reason = `Ingen overlap med andre URL'er og ingen tilbagegang i GSC (klik ${fmt(totals.prev?.clicks ?? 0)} → ${fmt(totals.cur?.clicks ?? 0)}). Sidens indhold er ikke undersøgt.`
@@ -187,15 +195,24 @@ export function buildActionPlan(args: {
       : trend === 'tilbagegang' || trend === 'forsvundet' ? 'Undersøg årsagen (sæson, SERP-ændring, konkurrenter, overlap) før noget ændres. Indlæs siden for en supplerende analyse.'
       : lead0 ? `Indlæs siden og vurdér, om den opfylder en anden søgeintention eller et andet produktbehov end den analyserede side på «${lead0.keyword.replace(/ \(\+ .*$/, '')}».` : 'Verificér, om URL\'en stadig findes og får synlighed.'
     const significance: PlanEntry['significance'] = !inGsc ? 'Ukendt' : action === 'INGEN HANDLING' || action === 'BEHOLD' ? 'Lille' : (curImp >= 3000 && (action === 'OPTIMÉR' || trend === 'tilbagegang' || trend === 'forsvundet')) ? 'Stor' : curImp >= 300 || prevImp >= 300 ? 'Mellem' : 'Lille'
+    // Manuel strategisk relevans flytter prioriteten ét trin – kun for handlinger, og aldrig til noget, data ikke understøtter.
+    const rel = args.relevance?.[key] ?? null
+    const order: PlanPriority[] = ['lav', 'mellem', 'høj']
+    if (rel && (action === 'OPTIMÉR' || action === 'UNDERSØG')) {
+      const i = order.indexOf(priority)
+      const j = rel === 'høj' ? Math.min(2, i + 1) : rel === 'lav' ? Math.max(0, i - 1) : i
+      if (j !== i) { priority = order[j]; reason += ` Prioriteten er justeret ud fra den manuelt angivne strategiske relevans (${rel.toUpperCase()}).` }
+    }
+    const effort = action === 'OPTIMÉR' ? (ex && ex.itemCount >= 3 ? 'større (3 forslag)' : ex && ex.itemCount === 2 ? 'mellem (2 forslag)' : 'lille til mellem') : action === 'UNDERSØG' ? 'mellem (kræver manuel gennemgang)' : 'ingen'
     entries.push({
-      todo, significance,
+      todo, significance, relevance: rel, effort,
       url: info.url, key, isActive, topic: humanTopic(info.url), kind: urlKind(info.url), keywords, totals,
       avgPosition: { cur: wavg(perf.rows.map(r => ({ slot: r.cur }))), prev: wavg(perf.rows.map(r => ({ slot: r.prev }))) },
       action, priority, reason, documentation, documentationNote, contentExamined, variantOfActive,
       sources: Array.from(info.sources), topKeyword: topKw,
     })
   }
-  const pr = { høj: 0, middel: 1, lav: 2 }
+  const pr = { høj: 0, mellem: 1, lav: 2 }
   entries.sort((a, b) => pr[a.priority] - pr[b.priority] || (a.isActive === b.isActive ? 0 : a.isActive ? -1 : 1) || (b.totals.cur?.impressions ?? 0) - (a.totals.cur?.impressions ?? 0))
   const visible = entries.slice(0, MAX_PLAN_URLS)
   // Den analyserede URL vises altid

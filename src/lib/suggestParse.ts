@@ -15,6 +15,9 @@ export interface ParsedSuggestion {
   evidence: string
   source: string
   placement: string
+  verify?: string[] // SKAL VERIFICERES før publicering
+  isAddition?: boolean // tilføjelse, ikke ændring af eksisterende tekst
+  urlVerified?: boolean // kun linkforslag
 }
 
 export interface ParsedSuggestions {
