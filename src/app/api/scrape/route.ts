@@ -16,7 +16,7 @@ export async function POST(req: NextRequest) {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 55000)
   try {
-    const response = await fetch('https://api.firecrawl.dev/v1/scrape', {
+    const response = await fetch('https://api.firecrawl.dev/v2/scrape', {
       signal: ctrl.signal,
       method: 'POST',
       headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
