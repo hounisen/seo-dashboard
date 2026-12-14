@@ -125,9 +125,8 @@ export function PlanCardView(props: {
     <div data-testid="plan-card" className={`bg-white rounded-2xl p-5 shadow-sm border ${rejected ? 'opacity-50 border-gray-100' : card.critical ? 'border-red-200' : 'border-gray-100'}`}>
       <div className="flex flex-wrap items-center gap-2 mb-2">
         <span className="text-sm font-bold text-gray-800">{props.position}. {card.handling}</span>
-        <span data-testid="card-priority" className={`text-xs font-bold px-2 py-0.5 rounded-full ${PRIO_STYLE[card.priority]}`}>prioritet {card.priority}</span>
-        {card.critical && <span data-testid="card-critical" className="text-xs font-bold px-2 py-0.5 rounded-full bg-red-600 text-white">KRITISK</span>}
-        <span data-testid="card-status" className={`text-xs font-bold px-2 py-0.5 rounded-full ${card.status === 'Klar til godkendelse' ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}`}>{card.status}</span>
+        {card.critical && <span data-testid="card-critical" className="text-xs font-bold px-2 py-0.5 rounded-full bg-red-600 text-white" title="Faktuel eller sikkerhedsrelevant oplysning (konkrete tal, enheder eller standarder i teksten)">KRITISK</span>}
+        <span data-testid="card-status" className={`text-xs font-bold px-2 py-0.5 rounded-full ${card.status === 'RET' ? 'bg-blue-100 text-blue-700' : 'bg-amber-100 text-amber-700'}`} title={card.status === 'RET' ? 'Konkret forbedring med tilstrækkeligt grundlag til redaktionel godkendelse' : 'Relevant forbedring, men der mangler afgørende oplysninger – se «Skal verificeres»'}>{card.status}</span>
         <span data-testid="card-state" className={`text-xs font-bold ml-auto ${done ? 'text-emerald-600' : rejected ? 'text-red-500' : 'text-gray-400'}`}>{done ? '✓ GODKENDT (kladde – ikke publiceret)' : rejected ? 'AFVIST' : 'AFVENTER'}</span>
       </div>
       <div>
@@ -138,9 +137,16 @@ export function PlanCardView(props: {
         {row('Forslag', editing
           ? <textarea data-testid="card-edit" value={props.draft} onChange={e => props.onDraft(e.target.value)} rows={Math.min(10, Math.max(3, Math.ceil(props.draft.length / 70)))} className="w-full px-3 py-2 rounded-lg border border-gray-200 text-sm" />
           : <span data-testid="card-proposal"><DiffText current={card.nuvaerende} proposed={props.draft} /></span>)}
-        {row('Begrundelse', card.begrundelse || '–', 'card-reason')}
-        {row('Grundlag', <span className="text-xs text-gray-600">{card.grundlag || '–'}</span>, 'card-basis')}
+        {row('Hvorfor', card.begrundelse || '–', 'card-reason')}
       </div>
+      <details data-testid="card-doc" className="mt-2 text-xs text-gray-500">
+        <summary className="cursor-pointer font-semibold text-gray-500">Se begrundelse og dokumentation</summary>
+        <div className="mt-1 space-y-1">
+          <p><b>Grundlag:</b> <span data-testid="card-basis">{card.grundlag || '–'}</span></p>
+          <p><b>Prioritet:</b> <span data-testid="card-priority">{card.priority}</span> · <b>Status:</b> {card.status === 'RET' ? 'RET – tilstrækkeligt dokumenteret til redaktionel godkendelse' : 'AFKLAR – mangler afgørende oplysninger'}</p>
+          {card.critical && <p>Markeret kritisk, fordi teksten indeholder konkrete tal, enheder eller standarder/transportoplysninger.</p>}
+        </div>
+      </details>
       {card.verify.length > 0 && (
         <div data-testid="verify-box" className="mt-2 text-xs bg-red-50 border border-red-100 rounded-lg px-3 py-2 text-red-800">
           <b>Skal verificeres før publicering:</b>

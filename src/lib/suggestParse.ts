@@ -3,6 +3,7 @@
 // Ren logik uden netværk – bruges af /api/suggest og kan testes isoleret.
 
 import { capTotal } from '@/lib/optFormat'
+import { hasFactTokens } from '@/lib/suggestSafety'
 
 export const ELEMENTS = ['title', 'meta', 'h1', 'h2', 'intro', 'body', 'link'] as const
 export const EVIDENCE = ['dokumenteret', 'hypotese', 'redaktionel'] as const
@@ -167,7 +168,8 @@ export function validateSuggestions(obj: any, extraWarnings: string[] = []): Par
       evidence: s.evidence === 'dokumenteret' && s.element !== 'link' && observation.trim() ? 'dokumenteret' : s.evidence === 'redaktionel' ? 'redaktionel' : 'hypotese',
       source: str(s.source),
       placement: str(s.placement),
-      critical: s.critical === true,
+      // En AI-markering som kritisk gælder kun, når der er konkrete fakta (standard, mængde/enhed, transport-/sikkerhedsoplysning) i den nuværende eller foreslåede tekst
+      critical: s.critical === true && hasFactTokens(str(s.current) + ' ' + str(s.proposed)),
     })
   }
   if (dropped > 0) warnings.push(`${dropped} forslag manglede påkrævede felter eller havde ukendt element og er udeladt.`)

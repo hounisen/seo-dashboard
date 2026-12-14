@@ -3,14 +3,17 @@
 // prioriteret plan (max tre primære ændringer, kritiske vises altid), forslagskort og godkendt version.
 // Ingen netværk, ingen React – kan testes isoleret.
 
+import { hasFactTokens } from './suggestSafety'
+
 export type Outcome = 'BEHOLD' | 'RET' | 'AFKLAR'
 export type CardState = 'ny' | 'anvendt' | 'afvist'
 export type CardPriority = 'høj' | 'mellem' | 'lav'
-export type CardStatus = 'Klar til godkendelse' | 'Afventer verificering'
+export type CardStatus = 'RET' | 'AFKLAR'
 
 export const MAX_PRIMARY = 3
 export const MAX_TOTAL = 6
 
+const lc = (x: string) => (x === 'H1' ? x : x.toLowerCase())
 export const ELEMENT_LABEL: Record<string, string> = {
   title: 'Titel', meta: 'Meta-beskrivelse', h1: 'H1', h2: 'Underoverskrift', intro: 'Indledning', body: 'Brødtekst', link: 'Internt link',
 }
@@ -95,9 +98,10 @@ export function toCard(it: RawItem, index: number): Card {
     forslag: it.draft,
     begrundelse: firstSentences(it.judgement || it.reason || '', 2),
     grundlag: grundlagParts.join(' – '),
-    status: verify.length > 0 ? 'Afventer verificering' : 'Klar til godkendelse',
+    // RET = tilstrækkeligt dokumenteret til redaktionel godkendelse. AFKLAR = der mangler afgørende oplysninger (fx uverificerede produktpåstande).
+    status: verify.length > 0 ? 'AFKLAR' : 'RET',
     priority: priorityOf(it),
-    critical: !!it.critical,
+    critical: !!it.critical && hasFactTokens(it.current + ' ' + it.proposed),
     verify,
     state: it.state,
   }
@@ -147,6 +151,7 @@ export interface ConclusionCtx {
   serpMissing: boolean
   gsc: 'ok' | 'ingen' | 'valideringsfejl'
   stale: boolean
+  gscSentence?: string // kort, forsigtig observation af GSC-udviklingen (kun hvis validerede data findes)
 }
 
 export interface ElementOutcome { label: string; outcome: Outcome; note: string }
@@ -174,19 +179,21 @@ export function buildConclusion(c: ConclusionCtx): Conclusion {
   }
   const crit = live.filter(x => x.critical)
   const retLabels: string[] = []
-  for (let i = 0; i < live.length; i++) { const l = (ELEMENT_LABEL[live[i].element] || live[i].element).toLowerCase(); if (retLabels.indexOf(l) < 0) retLabels.push(l) }
-  const keepLabels = outcomes.filter(o => o.outcome === 'BEHOLD').map(o => o.label.toLowerCase())
+  for (let i = 0; i < live.length; i++) { const l = lc(ELEMENT_LABEL[live[i].element] || live[i].element); if (retLabels.indexOf(l) < 0) retLabels.push(l) }
+  const keepLabels = outcomes.filter(o => o.outcome === 'BEHOLD').map(o => lc(o.label))
   let overall: Outcome
+  const gscS = c.gsc === 'ok' && c.gscSentence ? c.gscSentence : ''
+  if (gscS) sentences.push(gscS)
   if (live.length === 0) {
     overall = 'BEHOLD'
     const why = firstSentences(c.behold?.reason || '', 1)
     sentences.push(`BEHOLD: ${why || 'det eksisterende indhold bevares – der er ikke dokumenteret en konkret mangel.'}`)
   } else {
     overall = 'RET'
-    sentences.push(crit.length > 0
-      ? `RET: ${crit.length === 1 ? 'ét kritisk punkt' : `${crit.length} kritiske punkter`} (faktuelt eller sikkerhedsrelevant) og i alt ${live.length} ${live.length === 1 ? 'ændring' : 'ændringer'} – ${retLabels.join(', ')}.`
-      : `RET: ${live.length} ${live.length === 1 ? 'ændring' : 'ændringer'} anbefales – ${retLabels.join(', ')}.`)
-    if (keepLabels.length > 0) sentences.push(`BEHOLD: ${keepLabels.join(', ')}.`)
+    const head = crit.length > 0
+      ? `RET: ${crit.length === 1 ? 'ét kritisk punkt' : `${crit.length} kritiske punkter`} (faktuelt eller sikkerhedsrelevant) og i alt ${live.length} ${live.length === 1 ? 'ændring' : 'ændringer'} – ${retLabels.join(', ')}`
+      : `RET: ${live.length} ${live.length === 1 ? 'ændring' : 'ændringer'} anbefales – ${retLabels.join(', ')}`
+    sentences.push(keepLabels.length > 0 ? `${head}; BEHOLD: ${keepLabels.join(', ')}.` : `${head}.`)
   }
   const afklar: string[] = []
   const pending = live.filter(x => (x.verify ?? []).length > 0).length

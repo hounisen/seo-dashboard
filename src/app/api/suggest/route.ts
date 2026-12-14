@@ -116,6 +116,7 @@ export async function POST(req: NextRequest) {
           businessContext: String(body?.businessContext ?? ''),
           knownUrls: Array.isArray(body?.knownUrls) ? body.knownUrls.map(String).slice(0, 600) : [],
           competitors: Array.isArray(body?.competitors) ? body.competitors.map(String).slice(0, 60) : [],
+          keyword: String(body?.targetKeyword ?? ''),
         }) as any
       }
       debug.briefGate = body?.brief?.gate ? { allowPerformanceBased: body.brief.gate.allowPerformanceBased, recommendBehold: body.brief.gate.recommendBehold } : undefined

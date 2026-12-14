@@ -1,0 +1,212 @@
+import { NextRequest, NextResponse } from 'next/server'
+import { createSign, createHash } from 'crypto'
+import { readOauthCfg, readSession, clearCookie, COOKIE_SESSION, type OauthCfg } from '@/lib/gscOauth'
+import { readJsonLimited } from '@/lib/inputGuard'
+import {
+  GscSettings, GscApiResult, RawRow, computePeriods, checkRetention, addDays, allowedHostsFrom, hostAllowed, siteAllowed,
+  totalFromRows, mergeQueries, standardLimitations, isIsoDate,
+} from '@/lib/gscApi'
+
+// Server-side integration til Google Search Console API (searchAnalytics.query).
+// To adgangsmåder (kun læseadgang, webmasters.readonly): (1) OAuth 2.0 – brugeren forbinder sin egen Google-konto (e-mail skal stå på GSC_ALLOWED_EMAILS);
+// (2) servicekonto. OAuth bruges, hvis det er sat op. Hemmeligheder ligger kun i Vercel Environment Variables / krypteret HttpOnly-cookie.
+export const runtime = 'nodejs'
+export const maxDuration = 60
+
+const SCOPE = 'https://www.googleapis.com/auth/webmasters.readonly'
+// Adresserne kan kun ændres via serverens miljøvariabler (bruges til test mod en mock-server)
+const TOKEN_URL = process.env.GSC_TOKEN_URL || 'https://oauth2.googleapis.com/token'
+const API = process.env.GSC_API_BASE_URL || 'https://www.googleapis.com/webmasters/v3/sites'
+const CACHE_MS = 30 * 60 * 1000
+
+// Den samlede fejlbesked til brugeren indeholder aldrig nøgler, tokens eller Googles rå svar.
+class GscError extends Error { constructor(public kind: string, msg: string, public status = 502) { super(msg) } }
+
+interface Creds { email: string; key: string }
+function readCreds(): Creds | null {
+  const raw = process.env.GSC_SERVICE_ACCOUNT_JSON
+  if (raw) {
+    try {
+      const j = JSON.parse(raw)
+      if (j && typeof j.client_email === 'string' && typeof j.private_key === 'string') return { email: j.client_email, key: j.private_key.replace(/\\n/g, '\n') }
+    } catch { /* ugyldig JSON behandles som ikke konfigureret */ }
+    return null
+  }
+  const email = process.env.GSC_CLIENT_EMAIL, key = process.env.GSC_PRIVATE_KEY
+  return email && key ? { email, key: key.replace(/\\n/g, '\n') } : null
+}
+
+const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')
+
+let tokenCache: { token: string; exp: number } | null = null
+async function getToken(c: Creds, signal: AbortSignal): Promise<string> {
+  const now = Math.floor(Date.now() / 1000)
+  if (tokenCache && tokenCache.exp - 60 > now) return tokenCache.token
+  const head = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
+  const claim = b64url(JSON.stringify({ iss: c.email, scope: SCOPE, aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 }))
+  let sig: string
+  try {
+    const s = createSign('RSA-SHA256'); s.update(head + '.' + claim); s.end()
+    sig = b64url(s.sign(c.key))
+  } catch {
+    throw new GscError('config', 'Servicekontoens private nøgle kan ikke bruges (ugyldigt format). Tjek miljøvariablen i Vercel.', 500)
+  }
+  const res = await fetch(TOKEN_URL, { method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: head + '.' + claim + '.' + sig }).toString() })
+  const j: any = await res.json().catch(() => ({}))
+  if (!res.ok || !j.access_token) {
+    throw new GscError('auth', res.status === 400 || res.status === 401 ? 'Google afviste servicekontoens login. Tjek nøglen, og at Search Console API er aktiveret i Google Cloud-projektet.' : 'Google-login midlertidigt utilgængeligt.', 502)
+  }
+  tokenCache = { token: j.access_token, exp: now + Number(j.expires_in || 3600) }
+  return j.access_token
+}
+
+// Access-token via refresh-token (OAuth). Cachet pr. refresh-token (hash) i hukommelsen indtil kort før udløb.
+const oauthTokens = new Map<string, { token: string; exp: number }>()
+async function getOauthToken(cfg: OauthCfg, rt: string, signal: AbortSignal): Promise<string> {
+  const id = createHash('sha256').update(rt).digest('hex'), now = Math.floor(Date.now() / 1000)
+  const hit = oauthTokens.get(id)
+  if (hit && hit.exp - 60 > now) return hit.token
+  const res = await fetch(cfg.tokenUrl, { method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt, client_id: cfg.clientId, client_secret: cfg.clientSecret }).toString() })
+  const j: any = await res.json().catch(() => ({}))
+  if (!res.ok || !j.access_token) {
+    if (res.status === 400 || res.status === 401) throw new GscError('reauth', 'Forbindelsen til Google er udløbet eller tilbagekaldt. Tryk «Forbind med Google» igen.', 401)
+    throw new GscError('upstream', 'Google-login er midlertidigt utilgængeligt. Prøv igen om lidt.', 502)
+  }
+  if (oauthTokens.size > 20) { const f = oauthTokens.keys().next().value; if (f !== undefined) oauthTokens.delete(f) }
+  oauthTokens.set(id, { token: j.access_token, exp: now + Number(j.expires_in || 3600) })
+  return j.access_token
+}
+
+type Who = 'oauth' | 'service-account'
+async function queryRaw(token: string, site: string, body: Record<string, unknown>, signal: AbortSignal, who: Who): Promise<RawRow[]> {
+  const res = await fetch(`${API}/${encodeURIComponent(site)}/searchAnalytics/query`, { method: 'POST', signal, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  if (!res.ok) {
+    if (res.status === 401) { tokenCache = null; oauthTokens.clear(); throw new GscError('auth', 'Google afviste adgangstokenet. Prøv igen.', 502) }
+    if (res.status === 403) throw new GscError('forbidden', who === 'oauth' ? 'Den forbundne Google-konto har ikke adgang til Search Console-ejendommen. Brug en konto, der er bruger på ejendommen.' : 'Servicekontoen har ikke adgang til Search Console-ejendommen. Tilføj servicekontoens e-mail som bruger (Fuld/Begrænset) i Search Console.', 502)
+    if (res.status === 404) throw new GscError('notfound', 'Search Console-ejendommen blev ikke fundet. Tjek GSC_SITE_URL (fx sc-domain:hounisen.com).', 502)
+    if (res.status === 429) throw new GscError('quota', 'Google har midlertidigt begrænset antallet af forespørgsler. Prøv igen om lidt, eller upload en GSC-fil.', 429)
+    if (res.status === 400) throw new GscError('bad', 'Google afviste forespørgslen (ugyldig periode eller filter).', 400)
+    throw new GscError('upstream', 'Search Console er midlertidigt utilgængelig.', 502)
+  }
+  const j: any = await res.json().catch(() => ({}))
+  return Array.isArray(j.rows) ? j.rows : []
+}
+
+const cache = new Map<string, { at: number; data: GscApiResult }>()
+
+function parseSettings(b: any): GscSettings | { error: string } {
+  const mode = b?.mode === '3m' || b?.mode === 'custom' ? b.mode : '28d'
+  const country = typeof b?.country === 'string' ? b.country.trim().toLowerCase() : 'dnk'
+  if (country && !/^[a-z]{3}$/.test(country)) return { error: 'Ugyldig landekode (brug tre bogstaver, fx dnk).' }
+  const device = b?.device === 'DESKTOP' || b?.device === 'MOBILE' || b?.device === 'TABLET' ? b.device : 'ALL'
+  const s: GscSettings = { mode, country, device }
+  if (mode === 'custom') {
+    const a = String(b?.customStart ?? ''), z = String(b?.customEnd ?? '')
+    if (!isIsoDate(a) || !isIsoDate(z)) return { error: 'Ugyldige datoer (brug åååå-mm-dd).' }
+    s.customStart = a; s.customEnd = z
+  }
+  return s
+}
+
+export async function POST(req: NextRequest) {
+  let body: any
+  try { body = await readJsonLimited(req, 4 * 1024) } catch { return NextResponse.json({ ok: false, kind: 'bad', error: 'Ugyldig forespørgsel.' }, { status: 400 }) }
+
+  const creds = readCreds()
+  const oauth = readOauthCfg()
+  const site = (process.env.GSC_SITE_URL || '').trim()
+  const allowed = allowedHostsFrom(process.env.GSC_ALLOWED_HOSTS)
+  const protectedOk = process.env.DASHBOARD_PROTECTION_CONFIRMED === 'true'
+  const siteOk = !!site && siteAllowed(site, allowed)
+  const who: Who = oauth ? 'oauth' : 'service-account'
+  const session = oauth ? readSession(req.headers.get('cookie'), oauth) : null
+
+  // Statuskald: røber kun om opsætningen er på plads (og hvilken konto der er forbundet til den, der spørger) – aldrig værdier
+  if (body?.action === 'status') {
+    const res = oauth
+      ? { ok: true, mode: 'oauth', configured: siteOk, connected: !!session, email: session ? session.email : undefined, protectionConfirmed: protectedOk, enabled: siteOk && !!session, connectUrl: '/api/gsc/oauth/start' }
+      : { ok: true, mode: creds ? 'service-account' : 'none', configured: !!creds && siteOk, connected: !!creds, protectionConfirmed: protectedOk, enabled: !!creds && siteOk && protectedOk }
+    const r = NextResponse.json(res); r.headers.set('Cache-Control', 'no-store'); return r
+  }
+
+  // Servicekonto: fail-closed, til ejeren har bekræftet adgangsbeskyttelse. OAuth er bundet til en tilladt, forbundet Google-konto.
+  if (!oauth && !protectedOk) return NextResponse.json({ ok: false, kind: 'protection', error: 'GSC-integrationen er slået fra, indtil adgangsbeskyttelse af dashboardet er bekræftet (miljøvariablen DASHBOARD_PROTECTION_CONFIRMED=true). Upload en GSC-fil i stedet.' }, { status: 403 })
+  if ((!oauth && !creds) || !site) return NextResponse.json({ ok: false, kind: 'config', error: 'GSC-integrationen er ikke sat op endnu. Upload en GSC-fil i stedet.' }, { status: 503 })
+  if (!siteOk) return NextResponse.json({ ok: false, kind: 'config', error: 'Search Console-ejendommen svarer ikke til det autoriserede domæne.' }, { status: 500 })
+  if (oauth && !session) return NextResponse.json({ ok: false, kind: 'reauth', error: 'Ikke forbundet til Google. Tryk «Forbind med Google» under Indstillinger og datakilder.' }, { status: 401 })
+  const query = (t: string, st: string, b: Record<string, unknown>, sig: AbortSignal) => queryRaw(t, st, b, sig, who)
+
+  const url = typeof body?.url === 'string' ? body.url.trim() : ''
+  if (!url || url.length > 2000 || !hostAllowed(url, allowed)) return NextResponse.json({ ok: false, kind: 'url', error: 'URL\'en hører ikke til et autoriseret Hounisen-domæne, så GSC-data kan ikke hentes.' }, { status: 400 })
+  const settings = parseSettings(body)
+  if ('error' in settings) return NextResponse.json({ ok: false, kind: 'bad', error: settings.error }, { status: 400 })
+
+  const key = JSON.stringify([who, session ? session.email : '', url, settings])
+  const hit = cache.get(key)
+  if (hit && Date.now() - hit.at < CACHE_MS) return NextResponse.json({ ok: true, data: { ...hit.data, cached: true } })
+
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 50000)
+  try {
+    const token = oauth && session ? await getOauthToken(oauth, session.rt, ctrl.signal) : await getToken(creds as Creds, ctrl.signal)
+    const filters = (extra: { dimension: string; operator: string; expression: string }[]) => {
+      const f = extra.slice()
+      if (settings.country) f.push({ dimension: 'country', operator: 'equals', expression: settings.country })
+      if (settings.device !== 'ALL') f.push({ dimension: 'device', operator: 'equals', expression: settings.device })
+      return f.length ? [{ groupType: 'and', filters: f }] : undefined
+    }
+    const base = (start: string, end: string, dims: string[], extra: { dimension: string; operator: string; expression: string }[], rowLimit: number) => ({
+      startDate: start, endDate: end, dimensions: dims, type: 'web', dataState: 'final', rowLimit, dimensionFilterGroups: filters(extra),
+    })
+
+    // 1) Seneste dato med finaliserede data (ikke lokal dagsdato)
+    const today = new Date().toISOString().slice(0, 10)
+    const probe = await query(token, site, base(addDays(today, -14), today, ['date'], [], 30), ctrl.signal)
+    let latest = ''
+    probe.forEach(r => { const d = r.keys && r.keys[0]; if (d && d > latest) latest = d })
+    if (!latest) throw new GscError('nodata', 'Search Console har ingen finaliserede data for de valgte filtre de seneste 14 dage.', 404)
+
+    const per = computePeriods(latest, settings)
+    if ('error' in per) throw new GscError('bad', per.error, 400)
+    const ret = checkRetention(per.previous, today)
+    if (ret) throw new GscError('bad', ret, 400)
+
+    // 2) Fem separate forespørgsler: samlet URL-performance (2 perioder), forespørgsler (2 perioder), URL-varianter
+    const pageEq = [{ dimension: 'page', operator: 'equals', expression: url }]
+    const path = (() => { try { return new URL(url).pathname } catch { return '' } })()
+    const [totCur, totPrev, qCur, qPrev, variantRows] = await Promise.all([
+      query(token, site, base(per.current.start, per.current.end, [], pageEq, 1), ctrl.signal),
+      query(token, site, base(per.previous.start, per.previous.end, [], pageEq, 1), ctrl.signal),
+      query(token, site, base(per.current.start, per.current.end, ['query'], pageEq, 250), ctrl.signal),
+      query(token, site, base(per.previous.start, per.previous.end, ['query'], pageEq, 250), ctrl.signal),
+      path.length > 1 ? query(token, site, base(per.current.start, per.current.end, ['page'], [{ dimension: 'page', operator: 'contains', expression: path.replace(/\/+$/, '') }], 10), ctrl.signal) : Promise.resolve([] as RawRow[]),
+    ])
+
+    const limitations = standardLimitations(settings)
+    if (qCur.length >= 250 || qPrev.length >= 250) limitations.push('Der er hentet de 250 øverste forespørgsler pr. periode; flere findes muligvis.')
+    const variants = variantRows
+      .map(r => ({ page: (r.keys && r.keys[0]) || '', clicks: Number(r.clicks || 0), impressions: Number(r.impressions || 0) }))
+      .filter(v => v.page && v.page !== url)
+    if (variants.length) limitations.push('Der findes GSC-data for andre URL-varianter af siden (vises under analysegrundlaget). De er ikke lagt sammen med den analyserede URL.')
+
+    const data: GscApiResult = {
+      source: 'api', site, url, searchType: 'web', country: settings.country, device: settings.device, mode: settings.mode,
+      periods: { current: per.current, previous: per.previous }, latestDataDate: latest,
+      totals: { cur: totalFromRows(totCur), prev: totalFromRows(totPrev) },
+      queries: mergeQueries(qCur, qPrev), variants, limitations, fetchedAt: new Date().toISOString(),
+    }
+    if (cache.size > 50) { const first = cache.keys().next().value; if (first !== undefined) cache.delete(first) }
+    cache.set(key, { at: Date.now(), data })
+    return NextResponse.json({ ok: true, data })
+  } catch (e) {
+    if (e instanceof GscError) {
+      const r = NextResponse.json({ ok: false, kind: e.kind, error: e.message }, { status: e.status })
+      if (e.kind === 'reauth' && oauth) r.headers.append('Set-Cookie', clearCookie(COOKIE_SESSION, '/api/gsc', oauth.secureCookies))
+      return r
+    }
+    const aborted = e instanceof Error && e.name === 'AbortError'
+    return NextResponse.json({ ok: false, kind: aborted ? 'timeout' : 'network', error: aborted ? 'Search Console svarede ikke i tide. Prøv igen, eller upload en GSC-fil.' : 'Netværksfejl mod Search Console. Prøv igen, eller upload en GSC-fil.' }, { status: aborted ? 504 : 502 })
+  } finally {
+    clearTimeout(timer)
+  }
+}

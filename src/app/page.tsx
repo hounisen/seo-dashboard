@@ -12,6 +12,8 @@ import FollowUp from './FollowUp'
 import { StartCard, ConclusionCard, PlanCardView } from './PlanView'
 import { toCard, rankCards, buildConclusion, buildApprovedVersion, guessKeyword, type Version as OptVersion, type Card } from '@/lib/optFormat'
 import { buildDataQuality, type DataQuality } from '@/lib/dataQuality'
+import { GscOverview } from './GscOverview'
+import { toPageRows, toPageMeta, performanceSentence, filtersLabel, periodLabel, DEFAULT_GSC_SETTINGS, type GscApiResult, type GscSettings, type Kpi } from '@/lib/gscApi'
 import { PAGE_TYPE_LABEL, PAGE_TYPE_FOCUS, suggestPageType } from '@/lib/pageType'
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -779,7 +781,7 @@ function ActionPlanView({ plan, suggStore, open, setOpen, loading, errors, onLoa
   )
 }
 
-function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, stored, onStore, onPatch, onClear, suggStore, gscPages, gscPagesMeta, ahrefsUrls, gscValidationError, analyzeUrl, resultFresh, pendingGen, onGenStarted, onApproved, dataFlags, grounds, history }: {
+function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, stored, onStore, onPatch, onClear, suggStore, gscPages, gscPagesMeta, ahrefsUrls, gscValidationError, analyzeUrl, resultFresh, pendingGen, onGenStarted, onApproved, dataFlags, grounds, history, apiTotals, gscSource }: {
   form: FormState
   setForm: React.Dispatch<React.SetStateAction<FormState>>
   result: SeoResult
@@ -801,6 +803,8 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
   onGenStarted: () => void
   onApproved: (v: OptVersion | null, count: number, approx: number) => boolean
   dataFlags: { serpMissing: boolean; gsc: 'ok' | 'ingen' | 'valideringsfejl' }
+  apiTotals: { cur: Kpi | null; prev: Kpi | null; days: number } | null // validerede totaler fra GSC-API'et (aldrig summer af søgeordsrækker)
+  gscSource: 'api' | 'manual' | 'none'
   grounds: React.ReactNode
   history: React.ReactNode
 }) {
@@ -851,7 +855,17 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
   const onRelevance = (k: string, v: Relevance | '') => setRelevance(prev => { const next = { ...prev }; if (v) next[k] = v; else delete next[k]; try { localStorage.setItem('seoRelevance', JSON.stringify(next)) } catch { /* ignorer */ } return next })
   const examinedSig = JSON.stringify(examined)
   // Genbrug beregnet brief og plan, så faneskift og tastetryk ikke giver genberegning
-  const brief0 = useMemo(() => buildBrief(result, pageText), [result, pageText])
+  // Ved API-data erstattes de summerede rækker af de separat hentede, validerede URL-totaler
+  const withApiTotals = <B extends { totals: { current: { clicks: number; impressions: number } | null; previous: { clicks: number; impressions: number } | null } }>(b: B): B => {
+    if (!apiTotals || gscSource !== 'api') return b
+    const k = (x: Kpi | null) => (x ? { clicks: x.clicks, impressions: x.impressions } : null)
+    const bb = b as unknown as { summary?: string[] }
+    // Linjen om summerede rækker erstattes af den korrekte beskrivelse af de separat hentede URL-totaler
+    const summary = (bb.summary ?? []).filter(l => l.indexOf('summer af filens rækker') < 0)
+    if (apiTotals.cur && apiTotals.prev) summary.unshift(`Klik ${apiTotals.prev.clicks.toLocaleString('da-DK')} → ${apiTotals.cur.clicks.toLocaleString('da-DK')}, visninger ${apiTotals.prev.impressions.toLocaleString('da-DK')} → ${apiTotals.cur.impressions.toLocaleString('da-DK')} (samlet URL-performance fra Google Search Console API, hentet separat fra søgeordsrækkerne).`)
+    return { ...b, summary, totals: { current: k(apiTotals.cur), previous: k(apiTotals.prev) } }
+  }
+  const brief0 = useMemo(() => withApiTotals(buildBrief(result, pageText)), [result, pageText, apiTotals, gscSource]) // eslint-disable-line react-hooks/exhaustive-deps
   const plan = useMemo(() => buildActionPlan({
     pageUrl: form.url, gscPages, periodInfo: gscPagesMeta?.periodInfo, validationError: gscValidationError || undefined, ahrefsUrls,
     overlap: result.overlap, brief: brief0,
@@ -898,7 +912,7 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
     const reqKey = key, reqUrl = form.url, reqVersion = version
     setLoading(true); setError(null)
     try {
-      const brief = buildBrief(result, [form.pageTitle, form.metaDescription, form.h1, toPlainText(form.bodyContent)].join(' '))
+      const brief = withApiTotals(buildBrief(result, [form.pageTitle, form.metaDescription, form.h1, toPlainText(form.bodyContent)].join(' ')))
       const payload = { ...makePayload(result, brief, { url: form.url, pageType: form.pageType, targetKeyword: form.targetKeyword, approved, title: form.pageTitle, meta: form.metaDescription, h1: form.h1, body: form.bodyContent }, false), userFocus: form.userFocus.trim().slice(0, 200) }
       const res = await fetch('/api/suggest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
       let d: any = null
@@ -946,6 +960,7 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
   const conclusion = buildConclusion({
     items, behold, hasProposals: !!stored && (items.length > 0 || !!behold), contentLoaded,
     present: { title: !!form.pageTitle.trim(), meta: !!form.metaDescription.trim(), h1: !!form.h1.trim(), body: form.bodyContent.trim().length > 0 },
+    gscSentence: gscSource === 'api' && apiTotals && brief0.dataStatus !== 'valideringsfejl' ? performanceSentence(apiTotals.cur, apiTotals.prev, apiTotals.days) : undefined,
     serpMissing: dataFlags.serpMissing, gsc: brief0.dataStatus === 'valideringsfejl' ? 'valideringsfejl' : brief0.dataStatus === 'ingen' || (!brief0.totals.current && brief0.keywords.length === 0) ? 'ingen' : 'ok', stale: staleNow,
   })
   const approvedCount = items.filter(i => i.state === 'anvendt').length
@@ -1000,7 +1015,7 @@ function SuggestPanel({ form, setForm, result, kwStatus, serpMap, scraped, store
         <p className="text-xs text-gray-400 mt-2">Søgeord, GSC- og Ahrefs-data, SERP-observationer, kilder, perioder, begrænsninger og uverificerede punkter. Åbning af dette felt henter ingen data.</p>
         <div className="mt-3 space-y-5">
           {(() => {
-            const b = buildBrief(result, [form.pageTitle, form.metaDescription, form.h1, toPlainText(form.bodyContent)].join(' '))
+            const b = withApiTotals(buildBrief(result, [form.pageTitle, form.metaDescription, form.h1, toPlainText(form.bodyContent)].join(' ')))
             const T: Record<string, string> = { fremgang: 'Fremgang', tilbagegang: 'Tilbagegang', blandet: 'Blandet', stabil: 'Stabil', ny: 'Ny synlighed', forsvundet: 'Forsvundet', 'for-faa-data': 'For få data' }
             return (
               <details data-testid="brief" className="mt-3 text-xs bg-gray-50 border border-gray-100 rounded-lg px-3 py-2">
@@ -1166,6 +1181,16 @@ export default function SeoDashboard() {
   const [gscValidationError, setGscValidationError] = useState('')
   const [ahrefsUrls, setAhrefsUrls] = useState<AhrefsUrlRow[]>([])
   const [gscDataNote, setGscDataNote] = useState('')
+  // Automatisk GSC (server-side API) – datakilden er enten 'api', 'manual' (uploadet fil) eller 'none'; de blandes aldrig
+  const [gscSource, setGscSource] = useState<'api' | 'manual' | 'none'>('none')
+  const [gscApi, setGscApi] = useState<GscApiResult | null>(null)
+  const [gscApiBusy, setGscApiBusy] = useState(false)
+  const [gscApiError, setGscApiError] = useState('')
+  const [gscApiStatus, setGscApiStatus] = useState<{ mode?: string; configured: boolean; connected?: boolean; email?: string; protectionConfirmed: boolean; enabled: boolean } | null>(null)
+  const [gscOauthNote, setGscOauthNote] = useState('')
+  const gscSourceRef = useRef(gscSource)
+  gscSourceRef.current = gscSource
+  const [gscSettings, setGscSettings] = useState<GscSettings & { customStart?: string; customEnd?: string }>({ ...DEFAULT_GSC_SETTINGS })
   // Alle analysesektioner ligger samlet under "Se analysegrundlaget" (ingen faner). inTab styrer kun, hvilke gamle sektioner der vises dér.
   const GROUND = ['overblik', 'keywords', 'konkurrent', 'gsc', 'anbefalinger']
   const inTab = (old: string) => GROUND.indexOf(old) >= 0
@@ -1403,6 +1428,8 @@ export default function SeoDashboard() {
     if (file.size > 25 * 1024 * 1024) { setGscFileName(file.name); setGscPages([]); setGscPagesMeta(undefined); setGscValidationError('Filen er for stor (maks. 25 MB). Eksportér et mindre udsnit fra GSC.'); return }
     setGscFileName(file.name)
     setGscValidationError(''); setGscPages([]); setGscPagesMeta(undefined)
+    // En manuelt uploadet fil erstatter API-data fuldstændigt – kilderne blandes aldrig
+    setGscApi(null); setGscApiError(''); setGscSource('manual')
 
     const isExcel = file.name.endsWith('.xlsx') || file.name.endsWith('.xls')
 
@@ -1655,10 +1682,71 @@ export default function SeoDashboard() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scraped, loadedUrl])
 
+  // Status for GSC-API'et (kalder ikke Google)
+  const loadGscStatus = useCallback(() => {
+    fetch('/api/gsc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'status' }) })
+      .then(r => r.json()).then(d => { if (d && d.ok) setGscApiStatus({ mode: d.mode, configured: !!d.configured, connected: !!d.connected, email: d.email, protectionConfirmed: !!d.protectionConfirmed, enabled: !!d.enabled }) })
+      .catch(() => setGscApiStatus(null))
+  }, [])
+  useEffect(() => {
+    loadGscStatus()
+    // Svar fra Google-login (callback sender tilbage med ?gsc=…); parameteren fjernes straks fra adressen
+    try {
+      const u = new URL(window.location.href), g = u.searchParams.get('gsc')
+      if (g) {
+        const MSG: Record<string, string> = {
+          connected: 'Forbundet til Google Search Console.',
+          denied: 'Forbindelsen blev afbrudt hos Google (ingen adgang givet).',
+          badstate: 'Login-forsøget kunne ikke bekræftes (udløbet eller ugyldigt). Prøv igen.',
+          tokenfail: 'Google afviste login. Tjek klient-ID, klient-hemmelighed og redirect-URI i Vercel og Google Cloud, og prøv igen.',
+          norefresh: 'Google udstedte ikke et vedvarende login. Fjern appens adgang på din Google-konto (Sikkerhed → Tredjepartsadgang), og prøv igen.',
+          forbidden: 'Den Google-konto er ikke på listen over tilladte konti.',
+          noscope: 'Adgang til Search Console blev fravalgt på samtykkeskærmen. Prøv igen og lad den være markeret.',
+          notconfigured: 'Google-login er ikke sat op på serveren.',
+        }
+        setGscOauthNote(MSG[g] || '')
+        u.searchParams.delete('gsc'); window.history.replaceState(null, '', u.pathname + (u.search ? u.search : '') + u.hash)
+        if (g === 'connected') setSidebarCollapsed(false)
+      }
+    } catch { /* ingen */ }
+  }, [loadGscStatus])
+
+  // Henter GSC-data for URL'en via serveren. Fejl blokerer aldrig analysen: kort fejl + mulighed for manuel upload.
+  // Ved fejl fjernes tidligere API-data helt, så gamle tal aldrig vises sammen med en ny periode eller URL
+  const dropApi = () => { setGscApi(null); if (gscSourceRef.current === 'api') { setGscSource('none'); setGscPages([]); setGscPagesMeta(undefined); setGscData([]); setGscValidationError('') } }
+  const fetchGsc = useCallback(async (url: string, st: GscSettings & { customStart?: string; customEnd?: string }): Promise<boolean> => {
+    setGscApiBusy(true); setGscApiError('')
+    try {
+      const res = await fetch('/api/gsc', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, mode: st.mode, country: st.country, device: st.device, customStart: st.customStart, customEnd: st.customEnd }),
+        signal: AbortSignal.timeout(65000),
+      })
+      let d: any = null
+      try { d = await res.json() } catch { /* ikke JSON */ }
+      if (d && d.kind === 'reauth') loadGscStatus()
+      if (!d || !d.ok || !d.data) { dropApi(); setGscApiError(String(d?.error || `GSC-API'et svarede ikke (HTTP ${res.status}).`)); return false }
+      const data = d.data as GscApiResult
+      setGscApi(data); setGscSource('api')
+      setGscPages(toPageRows(data)); setGscPagesMeta(toPageMeta(data)); setGscValidationError('')
+      setForm(prev => ({ ...prev, gscUrl: data.url, gscPeriod: periodLabel(data.periods.current) }))
+      return true
+    } catch {
+      dropApi(); setGscApiError('GSC-API\'et kunne ikke nås. Prøv igen, eller upload en GSC-fil.')
+      return false
+    } finally { setGscApiBusy(false) }
+  }, [])
+  // Brug API i stedet for en manuelt uploadet fil: filen fjernes, så de to kilder aldrig blandes
+  const switchToApi = () => {
+    setGscData([]); setGscPages([]); setGscPagesMeta(undefined); setGscValidationError(''); setGscFileName(''); setGscSource('none')
+    if (form.url.trim()) void fetchGsc(form.url.trim(), gscSettings)
+  }
+  const clearApiData = () => { setGscApi(null); setGscApiError(''); if (gscSource === 'api') { setGscSource('none'); setGscPages([]); setGscPagesMeta(undefined); setGscData([]); setGscValidationError('') } }
+
   const resetAll = () => {
     if (!confirm('Ryd alle felter og start forfra? Gemte forslag og historik beholdes.')) return
     setForm(DEFAULT_FORM)
-    setGscData([]); setGscPages([]); setGscPagesMeta(undefined); setAhrefsUrls([]); setGscValidationError('')
+    setGscData([]); setGscPages([]); setGscPagesMeta(undefined); setAhrefsUrls([]); setGscValidationError(''); setGscApi(null); setGscApiError(''); setGscSource('none')
     setGscFileName(''); setAhrefsData([]); setAhrefsFileName('')
     setScraped({ pageTitle: '', metaDescription: '', h1: '', bodyContent: '' })
     setOriginalResult(null); setActivePanel('dashboard'); setCompetitorAnalysis([]); setScrapeError('')
@@ -1672,6 +1760,7 @@ export default function SeoDashboard() {
     if (changedPage) {
       setScraped({ pageTitle: '', metaDescription: '', h1: '', bodyContent: '' }); setOriginalResult(null); setLoadedUrl('')
       setKwBasis(''); setPtBasis(''); kwEdited.current = false; ptEdited.current = false; setGscData([]); setPendingGen(false)
+      clearApiData()
     }
   }
 
@@ -1687,11 +1776,14 @@ export default function SeoDashboard() {
       setStage('Henter siden…')
       const r = await handleScrape(true)
       if (!r.ok) return
+      // GSC via API (hvis en manuel fil ikke er valgt). Kører parallelt med SERP; fejl stopper ikke analysen.
+      const gscJob: Promise<boolean> = (gscSource !== 'manual' && gscApiStatus?.enabled) ? (setStage('Henter Search Console-data…'), fetchGsc(url, gscSettings)) : Promise.resolve(false)
       if (r.keyword) {
         // Brugeren har set og kan rette søgeordet; at starte analysen bekræfter det
         setKwStatus(prev => ({ ...prev, [normKw(r.keyword)]: 'godkendt' }))
         if (!serpMap[normKw(r.keyword)]) { setStage('Måler søgeresultatet…'); await runSerp(r.keyword) }
       }
+      await gscJob
       setStage('Laver forslag…')
       setStartCollapsed(true)
       setPendingGen(true)
@@ -1709,10 +1801,10 @@ export default function SeoDashboard() {
           <div className="flex items-center gap-3">
             <div className="w-7 h-7 rounded-lg flex items-center justify-center text-sm font-bold text-white" style={{ background: '#4f7fff' }}>S</div>
             <span className="font-semibold text-sm text-gray-800">Sideoptimering</span>
-            {(ahrefsData.length > 0 || gscData.length > 0) && (
+            {(ahrefsData.length > 0 || (gscData.length > 0 && gscSource !== 'api')) && (
               <div className="flex items-center gap-1 ml-2">
                 <button onClick={() => setActivePanel('dashboard')} className={`px-3 py-1 rounded-full text-xs font-semibold transition ${activePanel === 'dashboard' ? 'bg-blue-100 text-blue-700' : 'text-gray-500 hover:bg-gray-100'}`}>Dashboard</button>
-                {gscData.length > 0 && (
+                {gscData.length > 0 && gscSource !== 'api' && (
                   <button onClick={() => setActivePanel('gsc')} className={`px-3 py-1 rounded-full text-xs font-semibold transition ${activePanel === 'gsc' ? 'bg-emerald-100 text-emerald-700' : 'text-gray-500 hover:bg-gray-100'}`}>GSC</button>
                 )}
                 {ahrefsData.length > 0 && (
@@ -1815,9 +1907,53 @@ export default function SeoDashboard() {
                   />
                   <p className="text-xs text-gray-400 mt-1.5">Varianter af dit primære keyword der scores separat</p>
                 </div>
+                <div data-testid="gsc-settings" className="rounded-xl border border-gray-100 bg-gray-50 p-3 space-y-2">
+                  <p className="text-xs font-semibold text-gray-600">Google Search Console (automatisk)</p>
+                  <p data-testid="gsc-api-status" className="text-[11px] text-gray-500">
+                    {gscApiStatus == null ? 'Status kunne ikke hentes.' : gscApiStatus.enabled ? `✓ Forbindelsen er sat op og aktiv${gscApiStatus.email ? ' (' + gscApiStatus.email + ')' : ''}. Data hentes automatisk ved «Analysér side».` : gscApiStatus.mode === 'oauth' ? (gscApiStatus.configured ? 'Ikke forbundet. Tryk «Forbind med Google» (kun læseadgang til Search Console).' : 'Ikke sat op endnu (serveren mangler GSC_SITE_URL). Upload en GSC-fil i stedet.') : !gscApiStatus.configured ? 'Ikke sat op endnu (serveren mangler GSC-legitimationsoplysninger). Upload en GSC-fil i stedet.' : 'Slået fra, indtil adgangsbeskyttelse af dashboardet er bekræftet. Upload en GSC-fil i stedet.'}
+                  </p>
+                  {gscOauthNote && <p data-testid="gsc-oauth-note" className="text-[11px] font-semibold text-gray-600">{gscOauthNote}</p>}
+                  {gscApiStatus?.mode === 'oauth' && gscApiStatus.configured && (gscApiStatus.connected
+                    ? <button data-testid="gsc-disconnect" onClick={async () => { try { await fetch('/api/gsc/oauth/disconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }) } catch { /* ignorer */ } clearApiData(); setGscOauthNote('Forbindelsen er afbrudt.'); loadGscStatus() }} className="text-xs font-semibold text-red-600 hover:underline">Afbryd forbindelsen</button>
+                    : <a data-testid="gsc-connect" href="/api/gsc/oauth/start" className="inline-block text-xs font-semibold text-blue-600 hover:underline">Forbind med Google</a>)}
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <label className="block text-gray-500">Periode
+                      <select data-testid="gsc-mode" value={gscSettings.mode} onChange={e => setGscSettings(prev => ({ ...prev, mode: e.target.value as GscSettings['mode'] }))} className="mt-0.5 w-full rounded-lg border border-gray-200 bg-white px-2 py-1">
+                        <option value="28d">Seneste 28 dage mod de 28 før</option>
+                        <option value="3m">Seneste 3 måneder mod de 3 før</option>
+                        <option value="custom">Valgfri periode</option>
+                      </select>
+                    </label>
+                    <label className="block text-gray-500">Land
+                      <select data-testid="gsc-country" value={gscSettings.country} onChange={e => setGscSettings(prev => ({ ...prev, country: e.target.value }))} className="mt-0.5 w-full rounded-lg border border-gray-200 bg-white px-2 py-1">
+                        <option value="dnk">Danmark</option>
+                        <option value="">Alle lande</option>
+                      </select>
+                    </label>
+                    <label className="block text-gray-500">Enhed
+                      <select data-testid="gsc-device" value={gscSettings.device} onChange={e => setGscSettings(prev => ({ ...prev, device: e.target.value as GscSettings['device'] }))} className="mt-0.5 w-full rounded-lg border border-gray-200 bg-white px-2 py-1">
+                        <option value="ALL">Alle enheder</option>
+                        <option value="DESKTOP">Computer</option>
+                        <option value="MOBILE">Mobil</option>
+                        <option value="TABLET">Tablet</option>
+                      </select>
+                    </label>
+                    <div className="text-gray-400 self-end pb-1">Søgetype: Google Web Search</div>
+                  </div>
+                  {gscSettings.mode === 'custom' && (
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <label className="block text-gray-500">Fra<input data-testid="gsc-custom-start" type="date" value={gscSettings.customStart ?? ''} onChange={e => setGscSettings(prev => ({ ...prev, customStart: e.target.value }))} className="mt-0.5 w-full rounded-lg border border-gray-200 bg-white px-2 py-1" /></label>
+                      <label className="block text-gray-500">Til<input data-testid="gsc-custom-end" type="date" value={gscSettings.customEnd ?? ''} onChange={e => setGscSettings(prev => ({ ...prev, customEnd: e.target.value }))} className="mt-0.5 w-full rounded-lg border border-gray-200 bg-white px-2 py-1" /></label>
+                      <p className="col-span-2 text-[11px] text-gray-400">Sammenligningsperioden er lige lang og ligger umiddelbart før. Kun færdige data bruges.</p>
+                    </div>
+                  )}
+                  {gscApiStatus?.enabled && form.url.trim() && (
+                    <button data-testid="gsc-fetch" onClick={() => { if (gscSource === 'manual') { if (!confirm('En uploadet GSC-fil erstattes af API-data. Fortsæt?')) return; switchToApi() } else void fetchGsc(form.url.trim(), gscSettings) }} disabled={gscApiBusy} className="text-xs font-semibold text-blue-600 hover:underline disabled:opacity-50">{gscApiBusy ? 'Henter…' : 'Hent GSC-data igen med disse indstillinger'}</button>
+                  )}
+                </div>
                 <div>
                   <label className="text-xs font-semibold text-gray-500 block mb-1.5">
-                    Google Search Console data <span className="text-gray-300">(valgfri CSV)</span>
+                    Google Search Console data <span className="text-gray-300">(manuel fil – bruges i stedet for API'et)</span>
                   </label>
                   <div className="relative">
                     <input
@@ -1841,7 +1977,7 @@ export default function SeoDashboard() {
                     <>
                       <div className="flex items-center justify-between mt-2">
                         <p className="text-xs text-green-600 font-medium">✓ {gscData.length} keywords indlæst</p>
-                        <button onClick={() => { setGscData([]); setGscPages([]); setGscPagesMeta(undefined); setGscValidationError(''); setGscFileName(''); setActivePanel('dashboard') }} className="text-xs text-gray-400 hover:text-red-500 transition">× Fjern</button>
+                        <button onClick={() => { setGscData([]); setGscPages([]); setGscPagesMeta(undefined); setGscValidationError(''); setGscFileName(''); setGscApi(null); setGscSource('none'); setActivePanel('dashboard') }} className="text-xs text-gray-400 hover:text-red-500 transition">× Fjern</button>
                       </div>
                       <GscPreview data={gscData} />
                     </>
@@ -2099,6 +2235,29 @@ export default function SeoDashboard() {
               onKeyword={v => { kwEdited.current = true; setKwBasis(''); updateForm('targetKeyword', v) }}
               onPageType={v => { ptEdited.current = true; setPtBasis(''); setForm(prev => ({ ...prev, pageType: v })) }}
               onAnalyse={handleAnalyse} onToggle={() => setStartCollapsed(!startCollapsed)} onReset={resetAll} />
+            {contentForUrl && dataQuality.critical && !gscValidationError && (
+              <div data-testid="dq-banner" className="rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700">{dataQuality.headline} <span className="font-normal text-xs">Detaljer under «Se analysegrundlaget».</span></div>
+            )}
+            {contentForUrl && (() => {
+              const man = gscSource === 'manual' ? buildPerformance(gscPages, gscPagesMeta?.periodInfo, form.url, gscValidationError || undefined) : null
+              const asKpi = (x: { clicks: number; impressions: number } | null | undefined): Kpi | null => (x ? { clicks: x.clicks, impressions: x.impressions, ctr: x.impressions > 0 ? x.clicks / x.impressions : null, position: null } : null)
+              const api = gscSource === 'api' ? gscApi : null
+              const noData = !!api && !api.totals.cur
+              const settingsChanged = !!api && (api.mode !== gscSettings.mode || api.device !== gscSettings.device || (api.country || '') !== (gscSettings.country || '') || (api.mode === 'custom' && (api.periods.current.start !== gscSettings.customStart || api.periods.current.end !== gscSettings.customEnd)))
+              return <GscOverview
+                source={gscSource} apiAvailable={!!gscApiStatus?.enabled} loading={gscApiBusy}
+                cur={api ? api.totals.cur : man?.status === 'valideringsfejl' ? null : asKpi(man?.totals.cur)}
+                prev={api ? api.totals.prev : man?.status === 'valideringsfejl' ? null : asKpi(man?.totals.prev)}
+                periodText={api ? `${api.periods.current.start} – ${api.periods.current.end} mod ${api.periods.previous.start} – ${api.periods.previous.end}` : man?.currentLabel ? `${man.currentLabel}${man.previousLabel ? ' mod ' + man.previousLabel : ''}` : ''}
+                filtersText={api ? filtersLabel(api) : ''} fetchedAt={api?.fetchedAt} cached={api?.cached}
+                note={man ? 'Summer af rækkerne i den uploadede fil for denne URL – ikke validerede totaler (anonymiserede søgninger udelades). Filtre og position kendes ikke fra filen.' : api ? api.limitations.slice(0, 1).join(' ') : undefined}
+                error={gscApiError} noDataForUrl={noData}
+                variantsNote={api && api.variants.length > 0 ? `Der findes data for URL-varianter (${api.variants.length}); de er ikke lagt sammen automatisk.` : undefined}
+                validationError={man?.status === 'valideringsfejl' ? (man.error || gscValidationError) : gscValidationError || undefined}
+                settingsChanged={settingsChanged}
+                onRetry={gscApiStatus?.enabled && form.url.trim() ? () => { void fetchGsc(form.url.trim(), gscSettings) } : undefined}
+                onUseApi={gscApiStatus?.enabled ? switchToApi : undefined} />
+            })()}
             {!result || !contentForUrl ? (
               <div data-testid="start-hint" className="bg-white rounded-2xl p-10 text-center shadow-sm border border-gray-100">
                 <p className="text-gray-500 text-sm">Skriv en URL og tryk &quot;Analysér side&quot;.</p>
@@ -2108,6 +2267,7 @@ export default function SeoDashboard() {
               <SuggestPanel form={form} setForm={setForm} result={result} kwStatus={kwStatus} serpMap={serpMap} scraped={scraped} stored={storedForUrl}
                 onStore={storeSugg} onPatch={patchSugg} onClear={clearSugg} suggStore={suggStore} gscPages={gscPages} gscPagesMeta={gscPagesMeta}
                 ahrefsUrls={ahrefsUrls} gscValidationError={gscValidationError} analyzeUrl={analyzeOther}
+                apiTotals={gscSource === 'api' && gscApi ? { cur: gscApi.totals.cur, prev: gscApi.totals.prev, days: gscApi.periods.current.days } : null} gscSource={gscSource}
                 resultFresh={resultFresh} pendingGen={pendingGen} onGenStarted={() => setPendingGen(false)} onApproved={onApproved} dataFlags={dataFlags}
                 history={<>
                 <p className="text-xs font-bold tracking-widest uppercase text-gray-400 -mb-2">A. Redaktionel sammenligning (ikke dokumentation for SEO-effekt)</p>
@@ -2794,7 +2954,7 @@ export default function SeoDashboard() {
       </div>
 
       <footer className="bg-white border-t border-gray-100 py-3 text-center text-xs text-gray-400">
-        SEO Dashboard · Hounisen · {new Date().getFullYear()}
+        SEO Dashboard · Hounisen · {new Date().getFullYear()} · <a href="/privacy" data-testid="privacy-link" className="underline hover:text-gray-600">Privatlivspolitik</a>
       </footer>
     </div>
   )
