@@ -797,13 +797,13 @@ export function analyzeSeo(input: SeoInput): SeoResult {
   const potential = isNew
     ? { score: null as number | null, notes: ['Ny side: potentiale beregnes ikke ud fra GSC. Manglende URL-historik er ikke et negativt signal.'], confidence: 'ingen' as 'ingen' | 'lav' | 'ok', queries: 0, impressions: 0 }
     : gscBlocked
-      ? { score: null as number | null, notes: [`Datavalideringsfejl: ${performance.error} Performanceberegninger (potentiale, CTR-analyse, klikestimater) er stoppet.`], confidence: 'ingen' as 'ingen' | 'lav' | 'ok', queries: 0, impressions: 0 }
+      ? { score: null as number | null, notes: [`Datavalideringsfejl: ${performance.error} Performanceberegninger (potentiale, CTR-analyse) er stoppet.`], confidence: 'ingen' as 'ingen' | 'lav' | 'ok', queries: 0, impressions: 0 }
       : computePotential(gsc, text, intentFit, potMeta, input.url)
   if (!isNew && !gscBlocked && performance.currentLabel) {
     if (performance.currentLabel) potential.notes.push(`Beregnet ud fra den aktuelle periode (${performance.currentLabel}) for denne URL.`)
     const t = performance.totals
     if (t.cur && t.prev) potential.notes.push(`Udvikling (${performance.previousLabel} → ${performance.currentLabel}): klik ${t.prev.clicks.toLocaleString('da-DK')} → ${t.cur.clicks.toLocaleString('da-DK')}, eksponeringer ${t.prev.impressions.toLocaleString('da-DK')} → ${t.cur.impressions.toLocaleString('da-DK')} (summer af filens rækker, ikke validerede totaler).`)
-    potential.notes.push('Potentialet er et indikatortal ud fra placering og CTR – ikke et dokumenteret trafikpotentiale. Klikestimater er teoretiske.')
+    potential.notes.push('Potentialet er et indikatortal ud fra placering og CTR – ikke et dokumenteret trafikpotentiale.')
   }
 
 

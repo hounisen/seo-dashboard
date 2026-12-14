@@ -2,6 +2,8 @@
 // Validering og sikker lokal reparation af Claude-svar til tekstforslag.
 // Ren logik uden netværk – bruges af /api/suggest og kan testes isoleret.
 
+import { capTotal } from '@/lib/optFormat'
+
 export const ELEMENTS = ['title', 'meta', 'h1', 'h2', 'intro', 'body', 'link'] as const
 export const EVIDENCE = ['dokumenteret', 'hypotese', 'redaktionel'] as const
 
@@ -18,6 +20,7 @@ export interface ParsedSuggestion {
   verify?: string[] // SKAL VERIFICERES før publicering
   isAddition?: boolean // tilføjelse, ikke ændring af eksisterende tekst
   urlVerified?: boolean // kun linkforslag
+  critical?: boolean // faktuel fejl, forkerte produktdata, enhedsfejl eller sikkerhedsrelevant oplysning – vises altid
 }
 
 export interface ParsedSuggestions {
@@ -43,6 +46,7 @@ const SUGGESTION_PROPS = {
   evidence: { type: 'string', enum: [...EVIDENCE] },
   source: { type: 'string' },
   placement: { type: 'string' },
+  critical: { type: 'boolean' },
 }
 export const SUGGEST_SCHEMA = {
   type: 'object',
@@ -163,11 +167,13 @@ export function validateSuggestions(obj: any, extraWarnings: string[] = []): Par
       evidence: s.evidence === 'dokumenteret' && s.element !== 'link' && observation.trim() ? 'dokumenteret' : s.evidence === 'redaktionel' ? 'redaktionel' : 'hypotese',
       source: str(s.source),
       placement: str(s.placement),
+      critical: s.critical === true,
     })
   }
   if (dropped > 0) warnings.push(`${dropped} forslag manglede påkrævede felter eller havde ukendt element og er udeladt.`)
-  if (valid.length > 3) { warnings.push(`Claude gav ${valid.length} forslag – kun de tre første vises.`); valid.length = 3 }
-  const suggestions = valid
+  const capped = capTotal(valid)
+  if (capped.dropped > 0) warnings.push(`Claude gav ${valid.length} forslag – ${capped.dropped} af de mindst vigtige er udeladt (kritiske forslag bevares altid).`)
+  const suggestions = capped.kept
   const behold = suggestions.length === 0
   const beholdReason = str(root.beholdReason) || (behold ? (dropped > 0 ? 'Ingen gyldige forslag i svaret.' : 'Claude foreslår ingen ændringer – eksisterende indhold bevares.') : '')
   if (behold && dropped > 0 && !hasBehold) return { ok: false, kind: 'manglende-felter', message: 'Alle forslag i svaret manglede påkrævede felter.' }

@@ -8,6 +8,8 @@ const norm = (t: string) => (t || '').toLowerCase().replace(/\s+/g, ' ')
 const FACT_PATTERNS: RegExp[] = [
   /\b(?:CE|ISO\s?\d[\w-]*|EN\s?\d[\w:-]*|DIN\s?\d[\w-]*|ASTM\s?[\w-]+|USP|ACS|Ph\.?\s?Eur\.?|MDR|IVDR|GMP|REACH)(?:-mærk\w*)?\b/gi,
   /\b\d+(?:[.,]\d+)?\s?(?:mm|cm|ml|µl|ul|l|g|kg|mg|%|°c|bar|mol|nm|stk|kr|dage|timer)\b/gi,
+  // Transport-/sikkerhedsoplysninger (fareklasse, UN-nummer, emballagegruppe, CAS, H-sætninger): må aldrig opfindes
+  /\b(?:fareklasse\s+\d+(?:\.\d+)?|UN\s?\d{4}|emballagegruppe\s+[IV]+|CAS(?:[- ]?(?:nr\.?|nummer))?\s?\d{2,7}-\d{2}-\d|H\d{3}[A-Z]{0,2})\b/gi,
   /\b(?:steril\w*|dag[- ]til[- ]dag|på lager|lagerført|gratis (?:fragt|levering)|garanti\w*|certificer\w*|godkendt til|latexfri|pudderfri|autoklav\w*)\b/gi,
 ]
 
