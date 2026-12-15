@@ -47,6 +47,30 @@ export function readOauthCfg(env: NodeJS.ProcessEnv = process.env): OauthCfg | n
   }
 }
 
+/** Fejlfinding af opsætningen: navne på manglende/ugyldige variabler og ufarlige nøgletal – aldrig selve værdierne (undtagen redirect-URI og begyndelsen af klient-ID). */
+export function oauthConfigDiag(env: NodeJS.ProcessEnv = process.env): { problems: string[]; info: Record<string, string | number | boolean> } {
+  const problems: string[] = []
+  const rawSecret = env.GSC_OAUTH_CLIENT_SECRET || '', secret = rawSecret.trim()
+  const clientId = (env.GSC_OAUTH_CLIENT_ID || '').trim(), redirect = (env.GSC_OAUTH_REDIRECT_URI || '').trim()
+  const cookie = env.GSC_OAUTH_COOKIE_SECRET || '', emails = (env.GSC_ALLOWED_EMAILS || '').split(/[,;\s]+/).filter(Boolean)
+  if (!clientId) problems.push('GSC_OAUTH_CLIENT_ID mangler')
+  if (!secret) problems.push('GSC_OAUTH_CLIENT_SECRET mangler')
+  if (!redirect) problems.push('GSC_OAUTH_REDIRECT_URI mangler')
+  else { const r = redirectUriProblem(redirect); if (r) problems.push('GSC_OAUTH_REDIRECT_URI: ' + r) }
+  if (!cookie) problems.push('GSC_OAUTH_COOKIE_SECRET mangler')
+  else if (cookie.length < 32) problems.push('GSC_OAUTH_COOKIE_SECRET er kortere end 32 tegn')
+  if (emails.length === 0) problems.push('GSC_ALLOWED_EMAILS mangler')
+  return {
+    problems,
+    info: {
+      redirectUri: redirect,
+      clientIdStart: clientId.slice(0, 12), clientIdLooksGoogle: /\.apps\.googleusercontent\.com$/.test(clientId),
+      secretLength: secret.length, secretLooksGoogle: secret.indexOf('GOCSPX-') === 0, secretHadWhitespaceOrQuotes: rawSecret !== secret || /^["']|["']$/.test(secret),
+      cookieSecretLength: cookie.length, allowedEmails: emails.length,
+    },
+  }
+}
+
 const b64u = (b: Buffer) => b.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')
 const unb64u = (s: string) => Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
 
@@ -87,19 +111,23 @@ export function setCookie(name: string, value: string, o: { maxAge: number; path
 }
 export const clearCookie = (name: string, path: string, secure: boolean) => setCookie(name, '', { maxAge: 0, path, secure })
 
-/** Udtrækker e-mail fra id_token modtaget direkte fra Googles token-endpoint over TLS (ikke fra browseren). */
-export function emailFromIdToken(idToken: string, clientId: string): string | null {
+/** Kontrollerer id_token (modtaget direkte fra Googles token-endpoint over TLS). Returnerer e-mail eller en kort årsag til afvisning. */
+export function checkIdToken(idToken: unknown, clientId: string): { email: string | null; problem: string | null } {
+  if (typeof idToken !== 'string' || !idToken) return { email: null, problem: 'mangler' }
   try {
     const p = JSON.parse(unb64u(idToken.split('.')[1] || '').toString('utf8'))
     const iss = String(p.iss || '')
-    if (iss !== 'https://accounts.google.com' && iss !== 'accounts.google.com') return null
+    if (iss !== 'https://accounts.google.com' && iss !== 'accounts.google.com') return { email: null, problem: 'forkert_udsteder' }
     const aud = Array.isArray(p.aud) ? p.aud : [p.aud]
-    if (aud.indexOf(clientId) < 0) return null
-    if (typeof p.exp === 'number' && p.exp < Math.floor(Date.now() / 1000)) return null
-    if (p.email_verified !== true || typeof p.email !== 'string') return null
-    return p.email.toLowerCase()
-  } catch { return null }
+    if (aud.indexOf(clientId) < 0) return { email: null, problem: 'forkert_klient' }
+    if (typeof p.exp === 'number' && p.exp < Math.floor(Date.now() / 1000)) return { email: null, problem: 'udloebet' }
+    if (typeof p.email !== 'string' || !p.email) return { email: null, problem: 'ingen_email' }
+    if (p.email_verified !== true) return { email: null, problem: 'email_ikke_bekraeftet' }
+    return { email: p.email.toLowerCase(), problem: null }
+  } catch { return { email: null, problem: 'ulaeselig' } }
 }
+/** Udtrækker e-mail fra id_token (null hvis id_token afvises). */
+export function emailFromIdToken(idToken: string, clientId: string): string | null { return checkIdToken(idToken, clientId).email }
 
 export interface Session { rt: string; email: string }
 export function readSession(cookieHeader: string | null | undefined, cfg: OauthCfg): Session | null {

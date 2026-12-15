@@ -1,3 +1,4 @@
+import { oauthLog, safeErrCode, tokenErrorHint } from '@/lib/oauthLog'
 import { NextRequest, NextResponse } from 'next/server'
 import { createSign, createHash } from 'crypto'
 import { readOauthCfg, readSession, clearCookie, COOKIE_SESSION, type OauthCfg } from '@/lib/gscOauth'
@@ -69,6 +70,7 @@ async function getOauthToken(cfg: OauthCfg, rt: string, signal: AbortSignal): Pr
   const res = await fetch(cfg.tokenUrl, { method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt, client_id: cfg.clientId, client_secret: cfg.clientSecret }).toString() })
   const j: any = await res.json().catch(() => ({}))
   if (!res.ok || !j.access_token) {
+    oauthLog('error', 'refresh_failed', { httpStatus: res.status, googleError: safeErrCode(j && j.error), hint: tokenErrorHint(safeErrCode(j && j.error), res.status, 'refresh') }, [rt, cfg.clientSecret])
     if (res.status === 400 || res.status === 401) throw new GscError('reauth', 'Forbindelsen til Google er udløbet eller tilbagekaldt. Tryk «Forbind med Google» igen.', 401)
     throw new GscError('upstream', 'Google-login er midlertidigt utilgængeligt. Prøv igen om lidt.', 502)
   }
