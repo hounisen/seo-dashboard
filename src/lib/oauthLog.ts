@@ -68,7 +68,7 @@ export function tokenErrorHint(code: string | null, status: number, kind: 'code'
 
 const SCOPE_FIELDS = ['requestedScopes', 'callbackScopes', 'tokenScopes']
 const SITE_FIELDS = ['site', 'similarSites']                                   // Search Console-ejendomsidentifikatorer (sc-domain:… eller URL) – ikke hemmelige
-const SITE_RE = /^(sc-domain:[A-Za-z0-9.\-]{1,100}|https?:\/\/[A-Za-z0-9.\-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._\-\/%]*)?)$/   // lister, hvor hvert element skal være et kendt scope-format
+export const SITE_RE = /^(sc-domain:[A-Za-z0-9.\-]{1,100}|https?:\/\/[A-Za-z0-9.\-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._\-\/%]*)?)$/   // lister, hvor hvert element skal være et kendt scope-format
 const URL_RE = /^https?:\/\/[A-Za-z0-9.\-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._\-\/]*)?$/        // adresse uden query/fragment/login (redirectUri)
 
 /** Skriver én linje JSON til serverloggen. `secrets` er kendte hemmeligheder, der skjules, hvis de mod forventning dukker op. */

@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createSign, createHash } from 'crypto'
 import { readOauthCfg, readSession, clearCookie, COOKIE_SESSION, type OauthCfg } from '@/lib/gscOauth'
 import { readJsonLimited } from '@/lib/inputGuard'
+import { GscTrace, traceEnabled, traceCacheHit } from '@/lib/gscTrace'
 import {
   GscSettings, GscApiResult, RawRow, computePeriods, checkRetention, addDays, allowedHostsFrom, hostAllowed, siteAllowed,
   totalFromRows, mergeQueries, standardLimitations, isIsoDate,
@@ -106,9 +107,10 @@ async function diagnose(res: Response, token: string, site: string, who: Who): P
   return { g, sum }
 }
 
-async function queryRaw(token: string, site: string, body: Record<string, unknown>, signal: AbortSignal, who: Who): Promise<RawRow[]> {
+async function queryRaw(token: string, site: string, body: Record<string, unknown>, signal: AbortSignal, who: Who, trace: GscTrace | null = null, label = ''): Promise<RawRow[]> {
   const res = await fetch(`${API}/${encodeURIComponent(site)}/searchAnalytics/query`, { method: 'POST', cache: 'no-store', signal, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   if (!res.ok) {
+    if (trace) trace.call(label, site, body, res.status, null, null, null) // midlertidig diagnostik (GSC_DEBUG_TRACE) – ingen indflydelse på svaret
     const { g, sum } = await diagnose(res, token, site, who)
     if (res.status === 401) { tokenCache = null; oauthTokens.clear(); throw new GscError('auth', 'Google afviste adgangstokenet. Prøv igen.', 502) }
     if (res.status === 403) {
@@ -120,8 +122,11 @@ async function queryRaw(token: string, site: string, body: Record<string, unknow
     if (res.status === 400) throw new GscError('bad', 'Google afviste forespørgslen (ugyldig periode eller filter).', 400)
     throw new GscError('upstream', 'Search Console er midlertidigt utilgængelig.', 502)
   }
-  const j: any = await res.json().catch(() => ({}))
-  return Array.isArray(j.rows) ? j.rows : []
+  let isJson = true
+  const j: any = await res.json().catch(() => { isJson = false; return {} })
+  const rows: RawRow[] = Array.isArray(j.rows) ? j.rows : []
+  if (trace) trace.call(label, site, body, res.status, j, rows, isJson)
+  return rows
 }
 
 const cache = new Map<string, { at: number; data: GscApiResult }>()
@@ -166,7 +171,8 @@ export async function POST(req: NextRequest) {
   if ((!oauth && !creds) || !site) return NextResponse.json({ ok: false, kind: 'config', error: 'GSC-integrationen er ikke sat op endnu. Upload en GSC-fil i stedet.' }, { status: 503 })
   if (!siteOk) return NextResponse.json({ ok: false, kind: 'config', error: 'Search Console-ejendommen svarer ikke til det autoriserede domæne.' }, { status: 500 })
   if (oauth && !session) return NextResponse.json({ ok: false, kind: 'reauth', error: 'Ikke forbundet til Google. Tryk «Forbind med Google» under Indstillinger og datakilder.' }, { status: 401 })
-  const query = (t: string, st: string, b: Record<string, unknown>, sig: AbortSignal) => queryRaw(t, st, b, sig, who)
+  const trace = traceEnabled() ? new GscTrace() : null // midlertidig diagnostik; slået fra, medmindre GSC_DEBUG_TRACE=true
+  const query = (t: string, st: string, b: Record<string, unknown>, sig: AbortSignal, label: string) => queryRaw(t, st, b, sig, who, trace, label)
 
   const url = typeof body?.url === 'string' ? body.url.trim() : ''
   if (!url || url.length > 2000 || !hostAllowed(url, allowed)) return NextResponse.json({ ok: false, kind: 'url', error: 'URL\'en hører ikke til et autoriseret Hounisen-domæne, så GSC-data kan ikke hentes.' }, { status: 400 })
@@ -175,7 +181,10 @@ export async function POST(req: NextRequest) {
 
   const key = JSON.stringify([who, session ? session.email : '', url, settings])
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < CACHE_MS) return NextResponse.json({ ok: true, data: { ...hit.data, cached: true } })
+  if (hit && Date.now() - hit.at < CACHE_MS) {
+    if (trace) traceCacheHit({ reqId: trace.id, url, settings, ageSeconds: (Date.now() - hit.at) / 1000, ttlSeconds: CACHE_MS / 1000, fetchedAt: hit.data.fetchedAt, periods: hit.data.periods, totals: hit.data.totals })
+    return NextResponse.json({ ok: true, data: { ...hit.data, cached: true } })
+  }
 
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 50000)
@@ -195,7 +204,7 @@ export async function POST(req: NextRequest) {
     stage = 'probe'
     // 1) Seneste dato med finaliserede data (ikke lokal dagsdato)
     const today = new Date().toISOString().slice(0, 10)
-    const probe = await query(token, site, base(addDays(today, -14), today, ['date'], [], 30), ctrl.signal)
+    const probe = await query(token, site, base(addDays(today, -14), today, ['date'], [], 30), ctrl.signal, 'probe')
     let latest = ''
     probe.forEach(r => { const d = r.keys && r.keys[0]; if (d && d > latest) latest = d })
     if (!latest) throw new GscError('nodata', 'Search Console har ingen finaliserede data for de valgte filtre de seneste 14 dage.', 404)
@@ -210,11 +219,11 @@ export async function POST(req: NextRequest) {
     const pageEq = [{ dimension: 'page', operator: 'equals', expression: url }]
     const path = (() => { try { return new URL(url).pathname } catch { return '' } })()
     const [totCur, totPrev, qCur, qPrev, variantRows] = await Promise.all([
-      query(token, site, base(per.current.start, per.current.end, [], pageEq, 1), ctrl.signal),
-      query(token, site, base(per.previous.start, per.previous.end, [], pageEq, 1), ctrl.signal),
-      query(token, site, base(per.current.start, per.current.end, ['query'], pageEq, 250), ctrl.signal),
-      query(token, site, base(per.previous.start, per.previous.end, ['query'], pageEq, 250), ctrl.signal),
-      path.length > 1 ? query(token, site, base(per.current.start, per.current.end, ['page'], [{ dimension: 'page', operator: 'contains', expression: path.replace(/\/+$/, '') }], 10), ctrl.signal) : Promise.resolve([] as RawRow[]),
+      query(token, site, base(per.current.start, per.current.end, [], pageEq, 1), ctrl.signal, 'totCur'),
+      query(token, site, base(per.previous.start, per.previous.end, [], pageEq, 1), ctrl.signal, 'totPrev'),
+      query(token, site, base(per.current.start, per.current.end, ['query'], pageEq, 250), ctrl.signal, 'qCur'),
+      query(token, site, base(per.previous.start, per.previous.end, ['query'], pageEq, 250), ctrl.signal, 'qPrev'),
+      path.length > 1 ? query(token, site, base(per.current.start, per.current.end, ['page'], [{ dimension: 'page', operator: 'contains', expression: path.replace(/\/+$/, '') }], 10), ctrl.signal, 'variants') : Promise.resolve([] as RawRow[]),
     ])
 
     stage = 'compose'
@@ -231,6 +240,7 @@ export async function POST(req: NextRequest) {
       totals: { cur: totalFromRows(totCur), prev: totalFromRows(totPrev) },
       queries: mergeQueries(qCur, qPrev), variants, limitations, fetchedAt: new Date().toISOString(),
     }
+    if (trace) trace.summary({ who, url, settings, latest, today, periods: data.periods, rawTotCur: totCur, rawTotPrev: totPrev, totals: data.totals, variantsCount: variants.length, queriesMerged: data.queries.length, cacheTtlSeconds: CACHE_MS / 1000 })
     if (cache.size > 50) { const first = cache.keys().next().value; if (first !== undefined) cache.delete(first) }
     cache.set(key, { at: Date.now(), data })
     return NextResponse.json({ ok: true, data })
