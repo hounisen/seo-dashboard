@@ -40,6 +40,18 @@ export function safeErrName(e: unknown): string {
   return name + c
 }
 
+/** De første kodesteder (filnavn:linje:kolonne) i en fejls stak – uden stier og uden fejlbeskeder. Bruges til at finde, hvor en uventet fejl opstod. */
+export function safeFrames(e: unknown): string[] {
+  const st = e && typeof (e as any).stack === 'string' ? (e as any).stack as string : ''
+  const out: string[] = []
+  st.split('\n').slice(1).forEach(line => {
+    if (out.length >= 4 || line.indexOf('node:') >= 0 || line.indexOf('node_modules') >= 0) return
+    const m = line.match(/([A-Za-z0-9_.\-]{1,60}\.(?:js|ts|mjs|cjs)):(\d{1,7}):(\d{1,7})/)
+    if (m) out.push(m[1] + ':' + m[2] + ':' + m[3])
+  })
+  return out
+}
+
 /** Dansk hjælpetekst til de kendte tokenfejl fra Google. */
 export function tokenErrorHint(code: string | null, status: number, kind: 'code' | 'refresh' = 'code'): string {
   if (kind === 'refresh' && code === 'invalid_grant') return 'Det gemte login er tilbagekaldt eller udløbet (fx efter 7 dage, hvis appen står som Testing i Google Cloud). Brugeren skal forbinde igen.'
@@ -54,7 +66,9 @@ export function tokenErrorHint(code: string | null, status: number, kind: 'code'
   }
 }
 
-const SCOPE_FIELDS = ['requestedScopes', 'callbackScopes', 'tokenScopes']   // lister, hvor hvert element skal være et kendt scope-format
+const SCOPE_FIELDS = ['requestedScopes', 'callbackScopes', 'tokenScopes']
+const SITE_FIELDS = ['site', 'similarSites']                                   // Search Console-ejendomsidentifikatorer (sc-domain:… eller URL) – ikke hemmelige
+const SITE_RE = /^(sc-domain:[A-Za-z0-9.\-]{1,100}|https?:\/\/[A-Za-z0-9.\-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._\-\/%]*)?)$/   // lister, hvor hvert element skal være et kendt scope-format
 const URL_RE = /^https?:\/\/[A-Za-z0-9.\-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._\-\/]*)?$/        // adresse uden query/fragment/login (redirectUri)
 
 /** Skriver én linje JSON til serverloggen. `secrets` er kendte hemmeligheder, der skjules, hvis de mod forventning dukker op. */
@@ -65,9 +79,9 @@ export function oauthLog(level: 'info' | 'warn' | 'error', event: string, fields
     const v = fields[k]
     if (v === undefined) continue
     if (Array.isArray(v)) {
-      out[k] = v.slice(0, 12).map(x => (SCOPE_FIELDS.indexOf(k) >= 0 && SCOPE_RE.test(String(x)) && !hit(String(x))) ? String(x) : scrubText(x, 120, secrets))
+      out[k] = v.slice(0, 12).map(x => ((SCOPE_FIELDS.indexOf(k) >= 0 && SCOPE_RE.test(String(x))) || (SITE_FIELDS.indexOf(k) >= 0 && SITE_RE.test(String(x)))) && !hit(String(x)) ? String(x) : scrubText(x, 120, secrets))
     } else if (typeof v === 'string') {
-      out[k] = (k === 'redirectUri' && URL_RE.test(v) && !hit(v)) ? v : scrubText(v, 240, secrets)
+      out[k] = ((k === 'redirectUri' && URL_RE.test(v)) || (SITE_FIELDS.indexOf(k) >= 0 && SITE_RE.test(v))) && !hit(v) ? v : scrubText(v, 240, secrets)
     } else out[k] = v
   }
   const line = JSON.stringify(out)

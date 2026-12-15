@@ -1,3 +1,5 @@
+import { oauthLog, safeErrCode, safeErrName, safeFrames, safeScopes, scrubText, tokenErrorHint } from '@/lib/oauthLog'
+import { parseGoogleError, classify403, summarizeSites, forbiddenMessage, type SiteSummary } from '@/lib/gscDiag'
 import { NextRequest, NextResponse } from 'next/server'
 import { createSign, createHash } from 'crypto'
 import { readOauthCfg, readSession, clearCookie, COOKIE_SESSION, type OauthCfg } from '@/lib/gscOauth'
@@ -51,7 +53,7 @@ async function getToken(c: Creds, signal: AbortSignal): Promise<string> {
   } catch {
     throw new GscError('config', 'Servicekontoens private nøgle kan ikke bruges (ugyldigt format). Tjek miljøvariablen i Vercel.', 500)
   }
-  const res = await fetch(TOKEN_URL, { method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: head + '.' + claim + '.' + sig }).toString() })
+  const res = await fetch(TOKEN_URL, { method: 'POST', cache: 'no-store', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: head + '.' + claim + '.' + sig }).toString() })
   const j: any = await res.json().catch(() => ({}))
   if (!res.ok || !j.access_token) {
     throw new GscError('auth', res.status === 400 || res.status === 401 ? 'Google afviste servicekontoens login. Tjek nøglen, og at Search Console API er aktiveret i Google Cloud-projektet.' : 'Google-login midlertidigt utilgængeligt.', 502)
@@ -62,28 +64,58 @@ async function getToken(c: Creds, signal: AbortSignal): Promise<string> {
 
 // Access-token via refresh-token (OAuth). Cachet pr. refresh-token (hash) i hukommelsen indtil kort før udløb.
 const oauthTokens = new Map<string, { token: string; exp: number }>()
+const tokenScopes = new Map<string, string>() // access-token → scopes Google har givet (kun til diagnostik; i hukommelsen)
 async function getOauthToken(cfg: OauthCfg, rt: string, signal: AbortSignal): Promise<string> {
   const id = createHash('sha256').update(rt).digest('hex'), now = Math.floor(Date.now() / 1000)
   const hit = oauthTokens.get(id)
   if (hit && hit.exp - 60 > now) return hit.token
-  const res = await fetch(cfg.tokenUrl, { method: 'POST', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt, client_id: cfg.clientId, client_secret: cfg.clientSecret }).toString() })
+  const res = await fetch(cfg.tokenUrl, { method: 'POST', cache: 'no-store', signal, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt, client_id: cfg.clientId, client_secret: cfg.clientSecret }).toString() })
   const j: any = await res.json().catch(() => ({}))
   if (!res.ok || !j.access_token) {
+    oauthLog('error', 'refresh_failed', { httpStatus: res.status, googleError: safeErrCode(j && j.error), hint: tokenErrorHint(safeErrCode(j && j.error), res.status, 'refresh') }, [rt, cfg.clientSecret])
     if (res.status === 400 || res.status === 401) throw new GscError('reauth', 'Forbindelsen til Google er udløbet eller tilbagekaldt. Tryk «Forbind med Google» igen.', 401)
     throw new GscError('upstream', 'Google-login er midlertidigt utilgængeligt. Prøv igen om lidt.', 502)
   }
   if (oauthTokens.size > 20) { const f = oauthTokens.keys().next().value; if (f !== undefined) oauthTokens.delete(f) }
   oauthTokens.set(id, { token: j.access_token, exp: now + Number(j.expires_in || 3600) })
+  if (tokenScopes.size > 20) tokenScopes.clear()
+  tokenScopes.set(j.access_token, String(j.scope || ''))
   return j.access_token
 }
 
 type Who = 'oauth' | 'service-account'
+/** Kaldes ved fejl fra Search Console: logger status, Googles fejlkode og ejendomsidentifikatoren (aldrig tokens) og henter kontoens ejendomsliste ved 403/404. */
+async function diagnose(res: Response, token: string, site: string, who: Who): Promise<{ g: ReturnType<typeof parseGoogleError>; sum: SiteSummary | null }> {
+  const g = parseGoogleError(await res.json().catch(() => ({})))
+  let sum: SiteSummary | null = null, listStatus: number | null = null
+  if (res.status === 403 || res.status === 404) {
+    try {
+      const r = await fetch(API, { cache: 'no-store', headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(8000) })
+      listStatus = r.status
+      if (r.ok) sum = summarizeSites(await r.json().catch(() => ({})), site)
+    } catch { listStatus = 0 }
+  }
+  const sc = safeScopes(tokenScopes.get(token) || '')
+  oauthLog('error', 'gsc_query_failed', {
+    mode: who, httpStatus: res.status, googleStatus: g.status, googleReasons: g.reasons, googleMessage: scrubText(g.message, 200, [token]),
+    site, siteEncodedInPath: encodeURIComponent(site), siteLength: site.length, siteHasQuotesOrSpaces: /["'\s]/.test(site),
+    tokenScopes: tokenScopes.has(token) ? sc : undefined, tokenHasSearchConsoleScope: tokenScopes.has(token) ? sc.indexOf(SCOPE) >= 0 : undefined,
+    sitesListHttpStatus: listStatus, sitesVisibleToAccount: sum ? sum.count : undefined, siteListed: sum ? sum.listed : undefined,
+    sitePermissionLevel: sum ? sum.permissionLevel : undefined, similarSites: sum ? sum.similar : undefined,
+  }, [token])
+  return { g, sum }
+}
+
 async function queryRaw(token: string, site: string, body: Record<string, unknown>, signal: AbortSignal, who: Who): Promise<RawRow[]> {
-  const res = await fetch(`${API}/${encodeURIComponent(site)}/searchAnalytics/query`, { method: 'POST', signal, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  const res = await fetch(`${API}/${encodeURIComponent(site)}/searchAnalytics/query`, { method: 'POST', cache: 'no-store', signal, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   if (!res.ok) {
+    const { g, sum } = await diagnose(res, token, site, who)
     if (res.status === 401) { tokenCache = null; oauthTokens.clear(); throw new GscError('auth', 'Google afviste adgangstokenet. Prøv igen.', 502) }
-    if (res.status === 403) throw new GscError('forbidden', who === 'oauth' ? 'Den forbundne Google-konto har ikke adgang til Search Console-ejendommen. Brug en konto, der er bruger på ejendommen.' : 'Servicekontoen har ikke adgang til Search Console-ejendommen. Tilføj servicekontoens e-mail som bruger (Fuld/Begrænset) i Search Console.', 502)
-    if (res.status === 404) throw new GscError('notfound', 'Search Console-ejendommen blev ikke fundet. Tjek GSC_SITE_URL (fx sc-domain:hounisen.com).', 502)
+    if (res.status === 403) {
+      const kind = classify403(g)
+      throw new GscError(kind === 'apidisabled' ? 'apidisabled' : kind === 'scope' ? 'scope' : 'forbidden', forbiddenMessage(kind, who, site, g, sum), 502)
+    }
+    if (res.status === 404) throw new GscError('notfound', 'Search Console-ejendommen blev ikke fundet. Tjek GSC_SITE_URL (fx sc-domain:hounisen.com).' + (sum && !sum.listed ? ' Kontoen kan se ' + sum.count + ' ejendomme, men ikke «' + site + '».' : ''), 502)
     if (res.status === 429) throw new GscError('quota', 'Google har midlertidigt begrænset antallet af forespørgsler. Prøv igen om lidt, eller upload en GSC-fil.', 429)
     if (res.status === 400) throw new GscError('bad', 'Google afviste forespørgslen (ugyldig periode eller filter).', 400)
     throw new GscError('upstream', 'Search Console er midlertidigt utilgængelig.', 502)
@@ -147,6 +179,7 @@ export async function POST(req: NextRequest) {
 
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), 50000)
+  let stage = 'token' // hvor i forløbet vi er (token → probe → queries → compose); vises i svar og log, hvis noget fejler
   try {
     const token = oauth && session ? await getOauthToken(oauth, session.rt, ctrl.signal) : await getToken(creds as Creds, ctrl.signal)
     const filters = (extra: { dimension: string; operator: string; expression: string }[]) => {
@@ -159,6 +192,7 @@ export async function POST(req: NextRequest) {
       startDate: start, endDate: end, dimensions: dims, type: 'web', dataState: 'final', rowLimit, dimensionFilterGroups: filters(extra),
     })
 
+    stage = 'probe'
     // 1) Seneste dato med finaliserede data (ikke lokal dagsdato)
     const today = new Date().toISOString().slice(0, 10)
     const probe = await query(token, site, base(addDays(today, -14), today, ['date'], [], 30), ctrl.signal)
@@ -171,6 +205,7 @@ export async function POST(req: NextRequest) {
     const ret = checkRetention(per.previous, today)
     if (ret) throw new GscError('bad', ret, 400)
 
+    stage = 'queries'
     // 2) Fem separate forespørgsler: samlet URL-performance (2 perioder), forespørgsler (2 perioder), URL-varianter
     const pageEq = [{ dimension: 'page', operator: 'equals', expression: url }]
     const path = (() => { try { return new URL(url).pathname } catch { return '' } })()
@@ -182,6 +217,7 @@ export async function POST(req: NextRequest) {
       path.length > 1 ? query(token, site, base(per.current.start, per.current.end, ['page'], [{ dimension: 'page', operator: 'contains', expression: path.replace(/\/+$/, '') }], 10), ctrl.signal) : Promise.resolve([] as RawRow[]),
     ])
 
+    stage = 'compose'
     const limitations = standardLimitations(settings)
     if (qCur.length >= 250 || qPrev.length >= 250) limitations.push('Der er hentet de 250 øverste forespørgsler pr. periode; flere findes muligvis.')
     const variants = variantRows
@@ -199,13 +235,23 @@ export async function POST(req: NextRequest) {
     cache.set(key, { at: Date.now(), data })
     return NextResponse.json({ ok: true, data })
   } catch (e) {
+    // Hver fejl, der forlader ruten, logges her præcis én gang (de detaljerede logs ovenfor er ekstra) og bærer kort «trin» + fejltype i svaret.
     if (e instanceof GscError) {
-      const r = NextResponse.json({ ok: false, kind: e.kind, error: e.message }, { status: e.status })
+      oauthLog('error', 'gsc_request_failed', { branch: 'gsc-error', kind: e.kind, httpStatus: e.status, stage, mode: who })
+      const r = NextResponse.json({ ok: false, kind: e.kind, stage, error: e.message }, { status: e.status })
       if (e.kind === 'reauth' && oauth) r.headers.append('Set-Cookie', clearCookie(COOKIE_SESSION, '/api/gsc', oauth.secureCookies))
       return r
     }
     const aborted = e instanceof Error && e.name === 'AbortError'
-    return NextResponse.json({ ok: false, kind: aborted ? 'timeout' : 'network', error: aborted ? 'Search Console svarede ikke i tide. Prøv igen, eller upload en GSC-fil.' : 'Netværksfejl mod Search Console. Prøv igen, eller upload en GSC-fil.' }, { status: aborted ? 504 : 502 })
+    const errName = safeErrName(e)
+    const isNet = !aborted && e instanceof TypeError && /fetch failed|network|socket|ECONN|ENOTFOUND|ETIMEDOUT/i.test(String((e as Error).message) + String(((e as any).cause && (e as any).cause.code) || ''))
+    const kind = aborted ? 'timeout' : isNet ? 'network' : 'internal'
+    const status = aborted ? 504 : isNet ? 502 : 500
+    oauthLog('error', 'gsc_request_failed', { branch: 'unexpected-exception', kind, httpStatus: status, stage, mode: who, errName, errMessage: aborted ? undefined : scrubText((e as any) && (e as any).message, 200, [process.env.GSC_OAUTH_CLIENT_SECRET || '']), frames: safeFrames(e) })
+    const msg = aborted ? 'Search Console svarede ikke i tide. Prøv igen, eller upload en GSC-fil.'
+      : isNet ? 'Netværksfejl mod Google (trin: ' + stage + ', ' + errName + '). Prøv igen, eller upload en GSC-fil.'
+      : 'Uventet fejl i dashboardets server (trin: ' + stage + ', fejltype: ' + errName + '). Upload en GSC-fil i stedet, og send trin og fejltype videre.'
+    return NextResponse.json({ ok: false, kind, stage, errName, error: msg }, { status })
   } finally {
     clearTimeout(timer)
   }
